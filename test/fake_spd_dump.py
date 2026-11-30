@@ -58,6 +58,7 @@ def dump(name, start, length, fn):
     log("\nRead Part Done: %s+0x%x, target: 0x%x, read: 0x%x\n" % (name, start, length, len(data)))
 
 def write(name, fn):
+    if os.environ.get("FAKE_SLOW"): time.sleep(float(os.environ["FAKE_SLOW"]))
     data = open(fn, "rb").read()
     log("file size : 0x%x\n" % len(data))
     if "runtimenv" in name:

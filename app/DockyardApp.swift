@@ -10,16 +10,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let r = runner, r.running else { return .terminateNow }
         let a = NSAlert()
         a.messageText = "还在\(r.job?.title ?? "运行")，确定退出？"
-        a.informativeText = r.canCancelSafely
+        let safe = r.canCancelSafely && !r.stopping
+        a.informativeText = safe
             ? "退出会中止这次操作。"
-            : "正在往 \(r.job?.deviceShort ?? "设备") 写入，现在退出可能让它停在半刷状态（之后重新还原就行）。"
+            : "正在往 \(r.job?.deviceShort ?? "设备") 写入。会等当前分区写完再停止并退出，不会留下写了一半的分区；"
+              + "之后设备是部分还原的状态，重新还原就行。"
         a.alertStyle = .warning
         a.addButton(withTitle: "继续运行")
-        a.addButton(withTitle: "退出")
+        a.addButton(withTitle: safe ? "退出" : "写完当前分区后退出")
         if a.runModal() == .alertFirstButtonReturn { return .terminateCancel }
-        r.cancel()
-        Thread.sleep(forTimeInterval: 1.0)   // 给 dockyard.py 一点时间关掉 spd_dump
-        return .terminateNow
+        if safe {
+            r.cancel()
+            Thread.sleep(forTimeInterval: 1.0)   // 给 dockyard.py 一点时间关掉 spd_dump
+            return .terminateNow
+        }
+        r.onFinished = { NSApp.reply(toApplicationShouldTerminate: true) }
+        if !r.stopping { r.cancel() }
+        return .terminateLater
     }
 }
 
@@ -118,6 +125,14 @@ enum Snapshot {
             ("11-restore-sheet", AnyView(RestoreSheet(backup: demoBackups[0], onCancel: {}, onStart: { _, _ in }))),
             ("12-home-multi", AnyView(ContentView(runner: Runner(), library: Library(demo: demoBackups), devices: [f50, other]))),
             ("13-home-locations", AnyView(ContentView(runner: Runner(), library: multiLocation, devices: [f50]))),
+            ("14-older-system", running {
+                $0.job = .restore(demoBackups[0], userdata: false, brom: false); $0.stage = "identify"; $0.running = true
+                $0.ask = Ask(id: "older_system", msg: "备份的系统（安全补丁 2025-01）比 F50 现在的（2025-09）旧，而这次不还原 userdata。\n系统降级后，现在的数据很可能解不开，开机会提示清除数据。建议勾选“连 userdata 一起还原”，或者取消。\n确定继续请输入 继续：",
+                             attempt: 1, detail: "", part: "") }),
+            ("15-stopping", running {
+                $0.job = .restore(demoBackups[0], userdata: true, brom: false); $0.stage = "write"; $0.running = true; $0.stopping = true
+                $0.stageText = "逐个比对，不一样的写回"
+                $0.progress = Progress(done: 0, total: 0, speed: 0, eta: nil, i: 41, n: 71, part: "boot_a", step: "write") }),
         ]
         for (name, view) in states {
             for dark in [false, true] {

@@ -35,6 +35,7 @@ import os
 import re
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -80,6 +81,9 @@ class Device:
         self.never_write = set(p.get("never_write", []))       # spd_dump 写入时跳过或只擦除：不参与还原
         self.not_in_r_all = set(p.get("not_in_read_all", []))  # "r all" 不读的分区
         self.restore_last = p.get("restore_last", [])          # 还原时放到最后、按这个顺序写
+        self.data_group = p.get("data_group", ["userdata", "metadata"])  # 要么一起还原，要么都不动
+        self.misc = p.get("misc", "misc")                      # AOSP 布局：recovery 命令、槽位、系统更新状态
+        self.boot = p.get("boot", "boot")                      # boot 镜像头里有系统版本和安全补丁
 
     def connect_args(self, mode):
         """spd_dump 的连接参数和工作目录；{vendor} 换成 vendor/<ID>"""
@@ -208,8 +212,25 @@ def _cleanup():
     del _aliases[:]
 
 
+WRITING = False   # 还原的比对/写入/核对阶段：取消要等当前分区做完再停
+STOP = 0          # 收到取消的次数
+
+
+class StopRequested(Exception):
+    """写入阶段收到取消：在分区之间停下"""
+
+
 def _on_signal(signum, frame):
+    global STOP
+    STOP += 1
+    if WRITING and STOP == 1:
+        return            # 第一次只做记号，restore 在分区之间检查；再取消一次就强制停
     raise KeyboardInterrupt
+
+
+def check_stop():
+    if STOP:
+        raise StopRequested()
 
 
 atexit.register(_cleanup)
@@ -311,6 +332,67 @@ def keep_awake():
         pass
 
 
+VAB_MAGIC = 0x56740AB0
+VAB_STATUS = {0: "没有", 1: "状态未知", 2: "快照已生成、等待合并", 3: "正在合并", 4: "已取消"}
+
+
+def read_misc(path):
+    """按 AOSP 布局读 misc：开头 recovery 命令，0x800 当前槽，0x8000 虚拟 A/B 的合并状态。读不到的项不返回"""
+    try:
+        with open(path, "rb") as f:
+            m = f.read(0x8000 + 16)
+    except OSError:
+        return {}
+
+    def cstr(b):
+        return b.split(b"\0", 1)[0].decode("utf-8", "replace").strip()
+    out = {"command": cstr(m[0:32]), "recovery": cstr(m[64:832])}
+    if cstr(m[0x800:0x820]) in ("_a", "_b"):
+        out["slot"] = cstr(m[0x800:0x820])
+    if len(m) >= 0x8007 and struct.unpack("<I", m[0x8001:0x8005])[0] == VAB_MAGIC:
+        out["merge_status"] = m[0x8005]
+    return out
+
+
+def update_pending(misc):
+    return misc.get("merge_status") in (2, 3)
+
+
+def boot_version(path):
+    """boot 镜像头里的 (系统版本, (年, 月))；芯片里的加密钥匙绑定的就是这个补丁级别。不是 boot 镜像返回 None"""
+    try:
+        with open(path, "rb") as f:
+            h = f.read(48)
+    except OSError:
+        return None
+    if len(h) < 48 or h[:8] != b"ANDROID!":
+        return None
+    hv = struct.unpack("<I", h[40:44])[0]
+    v = struct.unpack("<I", h[16:20] if hv >= 3 else h[44:48])[0]
+    if not v:
+        return None
+    return (v >> 25, (v >> 18) & 0x7F, (v >> 11) & 0x7F), (((v >> 4) & 0x7F) + 2000, v & 0xF)
+
+
+def patch_text(bv):
+    return "%d-%02d" % bv[1] if bv else "未知"
+
+
+def older(a, b):
+    """a 比 b 旧：先比安全补丁，再比系统版本"""
+    return bool(a and b) and (a[1], a[0]) < (b[1], b[0])
+
+
+def system_info(img):
+    """从备份的分区里读：当前槽、boot 的系统版本和补丁、有没有没完成的系统更新、misc 里的 recovery 命令"""
+    misc = read_misc(os.path.join(img, DEV.misc + ".bin"))
+    slot = misc.get("slot", "_a")
+    bv = boot_version(os.path.join(img, DEV.boot + slot + ".bin"))
+    return {"slot": slot, "boot_patch": patch_text(bv) if bv else None,
+            "os_version": ".".join(map(str, bv[0])) if bv else None,
+            "pending_update": update_pending(misc), "recovery_command": misc.get("command", "")}
+
+
 def parse_xml(path):
     """spd_dump 的 partition_list：<Partition id="名字" size="MiB"/>，最后一个分区 size 是 0xffffffff（占满剩余）"""
     out = []
@@ -339,7 +421,9 @@ def device_info():
     try:
         subprocess.run([adb, "connect", serial], capture_output=True, timeout=8, stdin=subprocess.DEVNULL)
         props = {}
-        for k in ("ro.product.model", "ro.build.display.id", "ro.serialno", "ro.boot.slot_suffix"):
+        for k in ("ro.product.model", "ro.build.display.id", "ro.serialno", "ro.boot.slot_suffix",
+                  "ro.build.fingerprint", "ro.build.version.security_patch", "ro.vendor.build.security_patch",
+                  "ro.boot.verifiedbootstate", "ro.boot.flash.locked"):
             r = subprocess.run([adb, "-s", serial, "shell", "getprop", k], capture_output=True,
                                timeout=8, stdin=subprocess.DEVNULL, text=True)
             if r.returncode == 0 and r.stdout.strip():
@@ -714,13 +798,16 @@ def verify_new_backup(out, info, want_userdata):
             problems.append("%s：两次读出来不一样（连接不稳？）" % n)
     shutil.rmtree(chk, ignore_errors=True)
     total = sum(os.path.getsize(os.path.join(img, n + ".bin")) for n in sums)
-    info.update({"partitions": len(sums), "bytes": total, "problems": problems})
+    info.update({"partitions": len(sums), "bytes": total, "problems": problems, "system": system_info(img)})
     if problems:
         open(os.path.join(out, INCOMPLETE), "w").write("\n".join(problems))
         die("备份有问题，不能用来还原：\n  " + "\n  ".join(problems))
     with open(os.path.join(out, DONE_MARK), "w") as fo:
         json.dump(info, fo, ensure_ascii=False, indent=2)
     msg = "备份完成：%d 个分区，共 %s，用时 %d 分钟" % (len(sums), human(total), info["seconds"] // 60)
+    if info["system"]["pending_update"]:
+        msg += ("\n⚠ 备份时 %s 有没完成的系统更新（还在等待合并）。这份备份能用，但最好让它正常开机、"
+                "等更新完成后再备份一次。" % DEV.short)
     if GUI:
         emit("result", ok=True, msg=msg, path=out)
         return
@@ -770,6 +857,44 @@ def restore_order(names):
     return data + b + a + [n for n in late if n in names]
 
 
+def precheck_restore(s, tmp, img, restore_data):
+    """认完机器、写任何东西之前的检查：设备上有没有没完成的系统更新、备份的 misc 有没有待执行的
+    recovery 命令、备份的系统是不是比设备现在的旧。用户不输入“继续”就停，什么都不写"""
+    def read_dev(n):
+        s.cmd("r " + n)
+        return os.path.join(tmp, n + ".bin")
+
+    f = read_dev(DEV.misc)
+    cur = read_misc(f)
+    os.remove(f)
+    if update_pending(cur):
+        if ask("%s 上有没完成的系统更新（%s）。现在还原会和更新的快照冲突，可能开不了机。\n"
+               "建议先让它正常开机、等更新完成后再还原。仍要继续请输入 继续：" % (DEV.short, VAB_STATUS.get(cur["merge_status"])),
+               "pending_update").strip() != "继续":
+            raise SpdError("已取消，什么都没写。")
+    bak = read_misc(os.path.join(img, DEV.misc + ".bin"))
+    if bak.get("command"):
+        if ask("备份里的 misc 带着一条待执行的命令（%s %s）：还原后开机会执行它，可能会清空数据。\n"
+               "确定继续请输入 继续：" % (bak["command"], bak.get("recovery", "").replace("\n", " ")),
+               "backup_command").strip() != "继续":
+            raise SpdError("已取消，什么都没写。")
+    slot = cur.get("slot", "_a")
+    f = read_dev(DEV.boot + slot)
+    dv = boot_version(f)
+    os.remove(f)
+    bv = boot_version(os.path.join(img, DEV.boot + bak.get("slot", "_a") + ".bin"))
+    if older(bv, dv):
+        if restore_data:
+            why = ("备份的系统（安全补丁 %s）比 %s 现在的（%s）旧。\n系统能还原回去；但如果这期间升级过，"
+                   "芯片可能已经作废了旧的数据钥匙，开机时可能提示清除数据。" % (patch_text(bv), DEV.short, patch_text(dv)))
+        else:
+            why = ("备份的系统（安全补丁 %s）比 %s 现在的（%s）旧，而这次不还原 userdata。\n"
+                   "系统降级后，现在的数据很可能解不开，开机会提示清除数据。建议勾选“连 userdata 一起还原”，或者取消。"
+                   % (patch_text(bv), DEV.short, patch_text(dv)))
+        if ask(why + "\n确定继续请输入 继续：", "older_system", backup=patch_text(bv), device=patch_text(dv)).strip() != "继续":
+            raise SpdError("已取消，什么都没写。")
+
+
 def restore(out, mode, want_userdata, dry_run, want_dev=None):
     global DEV
     sums = check(out)
@@ -781,8 +906,11 @@ def restore(out, mode, want_userdata, dry_run, want_dev=None):
     DEV = pick_device(info["device"])
     img = os.path.join(out, "img")
     names = [rel[4:-4] for rel in sums]
-    if not want_userdata or not info.get("userdata"):
-        names = [n for n in names if n != "userdata"]
+    # 数据组（userdata + metadata）要么一起还原，要么都不动：解开 userdata 的钥匙、系统更新和 checkpoint 的状态
+    # 都在 metadata 里，只还原其中一个，数据可能解不开
+    restore_data = want_userdata and bool(info.get("userdata"))
+    held = [] if restore_data else [n for n in names if n in DEV.data_group]
+    names = [n for n in names if n not in held]
     skipped = [n for n in names if n in DEV.never_write]
     names = [n for n in names if n not in DEV.never_write]
     order = restore_order(names)
@@ -791,10 +919,14 @@ def restore(out, mode, want_userdata, dry_run, want_dev=None):
                                     props.get("ro.serialno", "序列号未知")))
     say("会核对并按需写回 %d 个分区%s。" % (len(order), "（含 userdata）" if "userdata" in order else ""))
     say("不会写：%s（刷机工具对它们是跳过/擦除，开机会自己重建）" % "、".join(skipped))
+    others = [n for n in held if n != "userdata"]
+    if others:
+        say("不还原 userdata，所以 %s 也不还原：解开数据的钥匙和系统更新状态在里面，必须和 userdata 一起还原。"
+            % "、".join(others))
     if dry_run:
         say("\n[演练] 写入顺序：\n  " + " ".join(order))
         if GUI:
-            emit("result", ok=True, msg="演练：会核对 %d 个分区" % len(order), order=order)
+            emit("result", ok=True, msg="演练：会核对 %d 个分区" % len(order), order=order, held=held)
         return
     if ask("\n确认还原请输入 还原 两个字：", "confirm_restore").strip() != "还原":
         die("已取消")
@@ -810,7 +942,8 @@ def restore(out, mode, want_userdata, dry_run, want_dev=None):
     os.makedirs(tmp)
     at, ai = spd_alias(tmp), spd_alias(img)     # 给 spd_dump 的路径：没有空格、足够短
     s = connect(mode, os.path.join(logdir, "restore-%s.log" % time.strftime("%Y%m%d-%H%M%S")))
-    report = {"same": [], "written": [], "mismatch": []}
+    report = {"same": [], "written": [], "mismatch": [], "held": held}
+    global WRITING
     try:
         stage("identify", "核对分区表，确认是同一台 " + DEV.short)
         s.cmd("path " + at)
@@ -827,6 +960,7 @@ def restore(out, mode, want_userdata, dry_run, want_dev=None):
                        "确定还要继续写入，请输入 继续：" % (n, DEV.short), "identity", part=n).strip() != "继续":
                     raise SpdError("已取消，什么都没写。")
                 break
+        precheck_restore(s, tmp, img, restore_data)
 
         def same(n):
             if n == "userdata":
@@ -837,8 +971,10 @@ def restore(out, mode, want_userdata, dry_run, want_dev=None):
             os.remove(f)
             return ok
 
+        WRITING = True
         stage("write", "逐个比对，不一样的写回")
         for i, n in enumerate(order, 1):
+            check_stop()
             progress(i=i, n=len(order), part=n, step="compare")
             if not GUI:
                 say("\n[%d/%d] %s" % (i, len(order), n))
@@ -847,8 +983,11 @@ def restore(out, mode, want_userdata, dry_run, want_dev=None):
                 if not GUI:
                     say("  和备份一样，跳过")
                 continue
+            check_stop()
             progress(i=i, n=len(order), part=n, step="write")
+            report["in_progress"] = n
             s.cmd("w %s %s" % (n, os.path.join(ai, n + ".bin")), timeout=6 * 3600)
+            del report["in_progress"]
             report["written"].append(n)
             say("%s 已写入" % n)
 
@@ -857,14 +996,18 @@ def restore(out, mode, want_userdata, dry_run, want_dev=None):
         stage("verify", "全部读回核对")
         rewrote = False
         for i, n in enumerate(order, 1):
+            check_stop()
             progress(i=i, n=len(order), part=n, step="verify")
             if n != "userdata" and not same(n):
                 say("%s 不一致，重写一次" % n)
+                report["in_progress"] = n
                 s.cmd("w %s %s" % (n, os.path.join(ai, n + ".bin")), timeout=3600)
+                del report["in_progress"]
                 rewrote = True
         if rewrote:
             stage("verify2", "重写过，再整体核对一遍")
             for i, n in enumerate(order, 1):
+                check_stop()
                 progress(i=i, n=len(order), part=n, step="verify")
                 if n != "userdata" and not same(n):
                     report["mismatch"].append(n)
@@ -874,18 +1017,52 @@ def restore(out, mode, want_userdata, dry_run, want_dev=None):
             size = os.path.getsize(f)
             n = min(64 << 20, size)
             for off in sorted({0, (size // 2) & ~0xFFFFF, size - n}):
+                check_stop()
                 part = os.path.join(tmp, "ud.bin")
                 s.cmd("read_part userdata %d %d ud.bin" % (off, n), confirm=True)
                 if sha256(part) != sha256_range(f, off, n):
                     report["mismatch"].append("userdata@%d" % off)
                 os.remove(part)
-    except SpdError as e:
+    except StopRequested:
+        # 停在两个分区之间：没有写了一半的分区。不自动重启，设备现在是部分还原的状态
+        WRITING = False
         s.kill()
         shutil.rmtree(tmp, ignore_errors=True)
+        report["cancelled"] = True
         json.dump(report, open(os.path.join(logdir, "restore-report.json"), "w"), ensure_ascii=False, indent=2)
-        if report["written"]:
-            die("还原中断：%s\n%s 可能停在半刷状态。不要慌：重新还原，已经一样的分区会自动跳过。" % (e, DEV.short))
-        die("还原中断：%s" % e)
+        summary = "写入 %d 个：%s" % (len(report["written"]), " ".join(report["written"]) or "无")
+        msg = ("已停止，停在两个分区之间，没有只写了一半的分区。\n%s现在是部分还原的状态，可能开不了机；"
+               "重新还原就行，已经一样的分区会自动跳过。" % ("" if not report["written"] else DEV.short + " "))
+        if GUI:
+            emit("result", ok=False, cancelled=True, msg=msg, summary=summary, report=report, code=130)
+        else:
+            say("\n本次：" + summary)
+            say(msg)
+        sys.exit(130)
+    except (SpdError, KeyboardInterrupt) as e:
+        WRITING = False
+        s.kill()
+        shutil.rmtree(tmp, ignore_errors=True)
+        half = report.pop("in_progress", None)
+        if half:
+            report["interrupted"] = half
+        json.dump(report, open(os.path.join(logdir, "restore-report.json"), "w"), ensure_ascii=False, indent=2)
+        if isinstance(e, KeyboardInterrupt):
+            why = "强制停止。" if (report["written"] or half) else "已取消，什么都没写。"
+        else:
+            why = "还原中断：%s" % e
+        if half:
+            why += "\n写 %s 的时候中断了，它可能只写了一半。" % half
+        if report["written"] or half:
+            why += "\n%s 可能停在半刷状态。不要慌：重新还原，已经一样的分区会自动跳过，写了一半的会重新写。" % DEV.short
+        if isinstance(e, KeyboardInterrupt):
+            if GUI:
+                emit("result", ok=False, cancelled=True, msg=why, report=report, code=130)
+            else:
+                say("\n" + why)
+            sys.exit(130)
+        die(why)
+    WRITING = False
     s.reset()
     shutil.rmtree(tmp, ignore_errors=True)
     json.dump(report, open(os.path.join(logdir, "restore-report.json"), "w"), ensure_ascii=False, indent=2)

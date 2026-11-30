@@ -128,6 +128,8 @@ final class Runner: ObservableObject {
     @Published var log = ""
     @Published var outcome: Outcome?
     @Published var running = false
+    @Published var stopping = false      // 已请求停止，正在等当前分区写完
+    var onFinished: (() -> Void)?        // 退出 App 时等它结束
 
     private var process: Process?
     private var stdin: FileHandle?
@@ -222,10 +224,15 @@ final class Runner: ObservableObject {
         }
     }
 
+    /// 取消。读取阶段马上停；还原的写入阶段第一次只是请求停止，dockyard.py 等当前分区写完再停；
+    /// 停止中再调用一次就是强制停止（正在写的分区可能只写一半）
     func cancel() {
         guard let p = process, p.isRunning else { return }
         ask = nil
-        p.terminate()   // SIGTERM：dockyard.py 会先关掉 spd_dump 再退出
+        if !canCancelSafely { stopping = true }
+        // 只给 dockyard.py 自己发 SIGTERM。不能用 p.terminate()：它会把信号也发给子进程，
+        // spd_dump 收到就当场退出，正在写的分区会只写一半。spd_dump 由 dockyard.py 负责停
+        kill(p.processIdentifier, SIGTERM)
     }
 
     func dismiss() {
@@ -301,6 +308,7 @@ final class Runner: ObservableObject {
 
     private func finished(code: Int) {
         running = false
+        stopping = false
         waiting = false
         ask = nil
         process = nil
@@ -313,6 +321,10 @@ final class Runner: ObservableObject {
         if outcome == nil {
             outcome = Outcome(ok: code == 0, msg: code == 0 ? "完成" : "程序异常退出（\(code)），详细见日志",
                               summary: "", path: nil, cancelled: false, code: code)
+        }
+        if let f = onFinished {
+            onFinished = nil
+            f()
         }
     }
 }

@@ -141,6 +141,43 @@ struct RunnerTest {
         ok(!lib.items.contains { $0.missing } && !Library.readConfig().extraBackups.contains(copy.path), "从列表中移除")
         ok(Library.isOffline(URL(fileURLWithPath: "/Volumes/DockyardNoSuchDisk/x")) && !Library.isOffline(spaced),
            "认出没连接的磁盘")
+        print("11 还原时取消：写完当前分区再停")
+        func flip(_ n: String) {
+            let u = URL(fileURLWithPath: dev + "/" + n + ".img")
+            var d = try! Data(contentsOf: u); d[4096] ^= 0xFF; try! d.write(to: u)
+        }
+        (o, _, _) = run(r, .restore(item, userdata: false, brom: false))      // 先和备份一致
+        flip("uboot_log"); flip("fbootlogo")
+        setenv("FAKE_SLOW", "0.3", 1)
+        var sawStopping = false, finishedCalled = false
+        r.onFinished = { finishedCalled = true }
+        (o, _, _) = run(r, .restore(item, userdata: false, brom: false), onStage: { s in
+            if s == "write" {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { r.cancel(); sawStopping = r.stopping }
+            }
+        })
+        unsetenv("FAKE_SLOW")
+        ok(sawStopping, "写入阶段点取消：界面显示“正在停止”")
+        ok(o?.cancelled == true && (o?.msg.contains("分区之间") ?? false), "停在分区之间：\(o?.msg ?? "")")
+        ok(!r.stopping && !r.running && finishedCalled, "结束后清掉停止状态，退出用的回调被调用")
+        Thread.sleep(forTimeInterval: 0.5)
+        let ps2 = Process(); ps2.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        ps2.arguments = ["-f", "fake_spd_dump"]; let pipe2 = Pipe(); ps2.standardOutput = pipe2
+        try! ps2.run(); ps2.waitUntilExit()
+        ok(String(decoding: pipe2.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, "没有残留 spd_dump 进程")
+
+        print("12 写前检查：备份比设备现在的旧要确认")
+        let bootURL = URL(fileURLWithPath: dev + "/boot_a.img")
+        var bb = try! Data(contentsOf: bootURL)
+        let v = UInt32((13 << 25) | (25 << 4) | 6)          // 13.0.0，补丁 2025-06（备份里是 2025-01）
+        bb.replaceSubrange(16..<20, with: withUnsafeBytes(of: v.littleEndian) { Data($0) })
+        try! bb.write(to: bootURL)
+        (o, _, asks) = run(r, .restore(item, userdata: false, brom: false), answers: ["older_system": ["no"]])
+        ok(asks.contains("older_system") && o?.ok == false, "问了“备份比现在旧”，不输入“继续”就停")
+        (o, _, asks) = run(r, .restore(item, userdata: false, brom: false), answers: ["older_system": ["继续"]])
+        ok(o?.ok == true, "输入“继续”后还原成功：\(o?.msg ?? "")")
+
         print("通过 \(passed) 个，失败 \(failed) 个")
         exit(failed == 0 ? 0 : 1)
     }

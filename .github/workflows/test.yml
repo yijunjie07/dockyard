@@ -1,0 +1,28 @@
+name: test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Engine tests (simulated device)
+        run: bash test/run_all.sh
+
+      - name: App protocol tests
+        run: python3 test/gui_test.py
+
+      - name: Swift integration tests
+        run: zsh test/runner_test.sh
+
+      # The built app is not uploaded: it contains device files that may not be redistributed.
+      - name: Build Dockyard.app
+        run: |
+          brew install libusb
+          zsh build-app.sh

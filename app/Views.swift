@@ -395,6 +395,7 @@ struct RestoreSheet: View {
                 Text("会先逐个读出 \(backup.deviceShort) 现在的分区和备份比对：一样的跳过，不一样的才写，写完全部读回核对。")
                 Text("先核对分区表和 IMEI 所在分区，不是同一台 \(backup.deviceShort) 会停下来问你。")
                 Text("校准记录（calinv）和运行时 NV（runtimenv）不写，开机会自己重建。")
+                Text("写之前还会检查：设备上有没有没完成的系统更新、备份的系统是不是比现在的旧。")
             }
             .font(.callout).foregroundStyle(.secondary)
             if backup.userdata {
@@ -405,6 +406,13 @@ struct RestoreSheet: View {
                     }
                 }
                 .toggleStyle(.checkbox)
+            }
+            if !(userdata && backup.userdata) {
+                Label(backup.userdata
+                      ? "不还原 userdata 时，metadata 也不还原：解开数据的钥匙和系统更新的状态都在里面，必须和 userdata 一起还原。"
+                      : "这份备份没有 userdata，所以 metadata 也不还原：解开数据的钥匙在里面，必须和 userdata 一起还原。",
+                      systemImage: "info.circle")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             if backup.profile?.supportsBrom ?? false {
                 Picker("连接方式", selection: $brom) {
@@ -439,13 +447,16 @@ struct RunView: View {
     let onClose: () -> Void
     @State private var showLog = false
     @State private var confirmCancel = false
+    @State private var confirmForce = false
 
     var body: some View {
         VStack(spacing: 0) {
             HStack {
                 Text(runner.job?.title ?? "").font(.title2.weight(.semibold))
                 Spacer()
-                if runner.running {
+                if runner.running && runner.stopping {
+                    Button("强制停止…") { confirmForce = true }.tint(.red)
+                } else if runner.running {
                     Button("取消") {
                         if runner.canCancelSafely { runner.cancel() } else { confirmCancel = true }
                     }
@@ -465,11 +476,17 @@ struct RunView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
         }
-        .alert("现在取消可能让 \(runner.job?.deviceShort ?? "设备") 停在半刷状态", isPresented: $confirmCancel) {
+        .alert("写完当前分区后停止？", isPresented: $confirmCancel) {
             Button("继续还原", role: .cancel) {}
-            Button("仍然取消", role: .destructive) { runner.cancel() }
+            Button("写完这个分区后停止") { runner.cancel() }
         } message: {
-            Text("之后重新还原就行，和备份一样的分区会自动跳过。")
+            Text("会等正在写的分区写完再停，不会留下写了一半的分区。停下后 \(runner.job?.deviceShort ?? "设备") 是部分还原的状态，重新还原就行，一样的分区会自动跳过。")
+        }
+        .alert("强制停止？", isPresented: $confirmForce) {
+            Button("等它写完", role: .cancel) {}
+            Button("强制停止", role: .destructive) { runner.cancel() }
+        } message: {
+            Text("会中断正在写的分区，它可能只写了一半，设备可能开不了机。之后重新还原会重写它。")
         }
     }
 
@@ -487,7 +504,14 @@ struct RunView: View {
                 Text("最多等 5 分钟。插上后几秒内会进入下载模式。").foregroundStyle(.secondary)
             }
         } else {
-            ProgressPanel(runner: runner)
+            VStack(alignment: .leading, spacing: 14) {
+                if runner.stopping {
+                    Label("正在停止：等当前分区写完就停（\(runner.progress.part.isEmpty ? "请稍候" : runner.progress.part)）",
+                          systemImage: "hourglass")
+                        .font(.callout.weight(.medium)).foregroundStyle(.orange)
+                }
+                ProgressPanel(runner: runner)
+            }
         }
     }
 
@@ -621,6 +645,14 @@ struct AskPanel: View {
     var brom: Bool { job?.brom ?? false }
     var dev: String { job?.deviceShort ?? "设备" }
 
+    var warningTitle: String {
+        switch ask.id {
+        case "pending_update": return "\(dev) 上有没完成的系统更新"
+        case "older_system": return "备份的系统比 \(dev) 现在的旧"
+        default: return "备份里带着一条开机命令"
+        }
+    }
+
     var body: some View {
         switch ask.id {
         case "plug":
@@ -669,6 +701,21 @@ struct AskPanel: View {
                 HStack {
                     Button("停止，什么都不写") { reply("no") }.keyboardShortcut(.cancelAction)
                     Button("继续写入") { reply("继续") }.tint(.red)
+                        .disabled(typed.trimmingCharacters(in: .whitespaces) != "继续")
+                }
+            }
+        case "pending_update", "older_system", "backup_command":
+            Card(icon: "exclamationmark.triangle.fill", tint: .orange) {
+                Text(warningTitle).font(.title3.weight(.medium))
+                Text(ask.msg.split(separator: "\n").filter { !$0.contains("请输入 继续") }.joined(separator: "\n"))
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Text("确定要继续，请输入“继续”：")
+                    TextField("在这里输入", text: $typed).textFieldStyle(.roundedBorder).frame(width: 110)
+                }
+                HStack {
+                    Button("停止，什么都不写") { reply("no") }.keyboardShortcut(.cancelAction)
+                    Button("继续") { reply("继续") }.tint(.orange)
                         .disabled(typed.trimmingCharacters(in: .whitespaces) != "继续")
                 }
             }
