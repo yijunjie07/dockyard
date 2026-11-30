@@ -1,0 +1,13 @@
+# Build output / 编译产物
+/build/
+/bin/
+/*.app
+
+# Third-party code and files fetched at build time / 编译时下载的第三方代码和文件
+/src/
+/vendor/
+
+# macOS / Python
+.DS_Store
+__pycache__/
+*.pyc

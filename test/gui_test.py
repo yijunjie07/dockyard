@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""测 dockyard.py --gui 的 JSON 事件协议（App 就是靠它工作的）。用法：python3 test/gui_test.py"""
+import json, os, shutil, signal, subprocess, sys, tempfile, time
+
+S = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+T = tempfile.mkdtemp(prefix="dockyardgui.")
+os.makedirs(T + "/tool")
+shutil.copy(S + "/dockyard.py", T + "/tool/")
+shutil.copytree(S + "/devices", T + "/tool/devices")
+subprocess.check_call([sys.executable, "-I", S + "/test/mkdev.py", T + "/dev"], stdout=subprocess.DEVNULL)
+with open(T + "/spd", "w") as f:
+    f.write('#!/bin/sh\nexec %s -I %s/test/fake_spd_dump.py "$@"\n' % (sys.executable, S))
+os.chmod(T + "/spd", 0o755)
+ENV = dict(os.environ, DOCKYARD_SPD=T + "/spd", DOCKYARD_BACKUPS=T + "/backups", DOCKYARD_MIN_FREE_GIB="0", FAKE_DEV=T + "/dev")
+for k in ("FAKE_FAIL", "FAKE_PAIRED", "FAKE_BADWRITE", "FAKE_STUCK", "FAKE_UNREADABLE", "FAKE_SLOW"):
+    ENV.pop(k, None)
+passed = failed = 0
+
+
+def ok(cond, name):
+    global passed, failed
+    if cond:
+        passed += 1
+        print("  PASS", name)
+    else:
+        failed += 1
+        print("  FAIL", name)
+
+
+def run(args, answers, env=None, on_event=None):
+    """跑一次，按 ask 的 id 回答；answers 是 {id: [回答…]}。返回 (事件列表, 退出码, 非 JSON 行)"""
+    p = subprocess.Popen([sys.executable, T + "/tool/dockyard.py"] + args + ["--gui"],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         env=dict(ENV, **(env or {})), text=True)
+    evs, junk = [], []
+    queues = {k: list(v) for k, v in answers.items()}
+    for line in p.stdout:
+        try:
+            e = json.loads(line)
+        except ValueError:
+            junk.append(line)
+            continue
+        evs.append(e)
+        if on_event:
+            on_event(p, e)
+        if e["ev"] == "ask":
+            q = queues.get(e["id"], [])
+            a = q.pop(0) if q else ""
+            p.stdin.write(a + "\n")
+            p.stdin.flush()
+    rc = p.wait()
+    return evs, rc, junk + p.stderr.read().splitlines()
+
+
+def result(evs):
+    r = [e for e in evs if e["ev"] == "result"]
+    return r[-1] if r else {}
+
+
+print("1 备份")
+evs, rc, junk = run(["backup"], {"plug": [""]})
+ok(rc == 0 and result(evs).get("ok"), "成功，有 result ok")
+ok(not junk, "标准输出全是 JSON，标准错误为空")
+ok([e["id"] for e in evs if e["ev"] == "stage"][:5] == ["plug", "wait", "read", "userdata", "recheck"], "阶段顺序")
+ok(any(e["ev"] == "log" for e in evs), "spd_dump 输出作为 log 事件")
+ok(any(e["ev"] == "progress" and e.get("part") for e in evs), "有进度事件")
+B = result(evs).get("path", "")
+ok(os.path.exists(os.path.join(B, "backup.json")), "备份目录完整")
+ok(os.path.basename(os.path.dirname(B)) == "zte-f50", "放在设备自己的目录")
+ok(any(e["ev"] == "ask" and e["id"] == "plug" and "F50" in e["msg"] for e in evs), "提示里用设备名")
+
+print("2 连不上：重试后成功 / 放弃")
+evs, rc, _ = run(["backup", "--no-userdata"], {"plug": ["", ""], "retry": [""]}, {"FAKE_FAIL": "1"})
+os.remove(T + "/dev/.fails")
+ok(rc == 0 and [e["id"] for e in evs if e["ev"] == "ask"] == ["plug", "retry", "plug"], "plug→retry→plug→成功")
+evs, rc, _ = run(["backup", "--no-userdata"], {"retry": ["q"]}, {"FAKE_FAIL": "9"})
+os.remove(T + "/dev/.fails")
+ok(rc == 1 and result(evs).get("ok") is False, "选放弃：result ok=false")
+r = [e for e in evs if e["ev"] == "ask" and e["id"] == "retry"]
+ok(r and "detail" in r[0] and r[0].get("attempt") == 1, "retry 带 attempt 和 detail")
+
+print("3 校验")
+evs, rc, _ = run(["check", B], {})
+ok(rc == 0 and result(evs).get("ok") and any(e["ev"] == "progress" for e in evs), "check 有进度和 result")
+
+print("4 刷回")
+p = os.path.join(T, "dev", "boot_a.img")
+b = bytearray(open(p, "rb").read()); b[5] ^= 0xFF; open(p, "wb").write(bytes(b))
+evs, rc, _ = run(["restore", B, "--no-userdata"], {"confirm_restore": ["刷回"], "plug": [""]})
+r = result(evs)
+ok(rc == 0 and r.get("ok") and r.get("report", {}).get("written") == ["boot_a"], "只写了 boot_a")
+ok([e["id"] for e in evs if e["ev"] == "stage"][-3:] == ["identify", "write", "verify"], "刷回阶段")
+ok(any(e["ev"] == "progress" and e.get("step") == "write" and e.get("part") == "boot_a" for e in evs), "写入进度")
+evs, rc, _ = run(["restore", B], {"confirm_restore": ["不"]})
+ok(rc == 1 and result(evs).get("ok") is False, "没确认就不刷")
+
+print("5 不是同一台")
+p = os.path.join(T, "dev", "prodnv.img"); keep = open(p, "rb").read()
+open(p, "wb").write(b"\0" + keep[1:])
+evs, rc, _ = run(["restore", B, "--no-userdata"], {"confirm_restore": ["刷回"], "identity": ["no"]})
+ok(rc == 1 and any(e["ev"] == "ask" and e["id"] == "identity" and e.get("part") == "prodnv" for e in evs), "问 identity，取消")
+open(p, "wb").write(keep)
+
+print("6 不一致（写入总坏）")
+evs, rc, _ = run(["restore", B, "--no-userdata"], {"confirm_restore": ["刷回"]}, {"FAKE_BADWRITE": "boot_a"})
+p = os.path.join(T, "dev", "boot_a.img"); b = bytearray(open(p, "rb").read()); b[100] ^= 1; open(p, "wb").write(bytes(b))
+evs, rc, _ = run(["restore", B, "--no-userdata"], {"confirm_restore": ["刷回"]}, {"FAKE_BADWRITE": "boot_a"})
+ok(rc == 2 and result(evs).get("code") == 2 and "boot_a" in result(evs).get("msg", ""), "result code=2 列出 boot_a")
+run(["restore", B, "--no-userdata"], {"confirm_restore": ["刷回"]})
+
+print("7 App 取消（SIGTERM）：不留 spd_dump 子进程")
+def cancel_once(p, e, state={"done": False}):
+    if e["ev"] == "stage" and e["id"] == "read" and not state["done"]:
+        state["done"] = True
+        time.sleep(0.5)
+        p.send_signal(signal.SIGTERM)
+evs, rc, _ = run(["backup", "--no-userdata"], {}, {"FAKE_SLOW": "0.2"}, cancel_once)
+time.sleep(0.5)
+left = subprocess.run(["pgrep", "-f", T + "/dev"], capture_output=True, text=True).stdout.strip()
+left = left or subprocess.run(["pgrep", "-f", "fake_spd_dump"], capture_output=True, text=True).stdout.strip()
+ok(rc == 130 and result(evs).get("cancelled"), "result cancelled，退出码 130")
+ok(not left, "没有残留的 spd_dump 进程")
+
+print("8 演练")
+evs, rc, _ = run(["restore", B, "--dry-run"], {})
+ok(rc == 0 and result(evs).get("ok") and result(evs).get("order", [])[-1] == "misc", "演练返回写入顺序")
+
+shutil.rmtree(T, ignore_errors=True)
+print("通过 %d 个，失败 %d 个" % (passed, failed))
+sys.exit(1 if failed else 0)

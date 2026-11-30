@@ -1,0 +1,44 @@
+{
+  "id": "zte-f50",
+  "name": "ZTE F50",
+  "short_name": "F50",
+  "aliases": ["MU300"],
+  "soc": "Unisoc UMS9620 (T760)",
+  "userdata_note": "UFI-TOOLS 设置、插件、Magisk 模块等；约 20 GiB，多 20 分钟左右",
+  "connect": {
+    "direct": {
+      "args": ["--wait", "300", "--kickto", "2", "exec"]
+    },
+    "brom": {
+      "args": ["--wait", "300", "exec_addr", "0x65012f48",
+               "fdl", "{vendor}/fdl1-dl.bin", "0x65000800",
+               "fdl", "{vendor}/fdl2-dl.bin", "0xb4fffe00", "exec"],
+      "cwd": "{vendor}",
+      "files": [
+        {"name": "fdl1-dl.bin",
+         "sha256": "4bebf3d2f19610023cadd2c536e8c22911ba942dcfa10dc1ac2bd317e349cd07",
+         "url": "https://raw.githubusercontent.com/dikeckaan/zte-f50-toolkit/f8a2da288898d95c2ad140ca582e7b341da1ff19/mac-f50/vendor/fdl1-dl.bin"},
+        {"name": "fdl2-dl.bin",
+         "sha256": "95fd4ecaeaf0d7d762c45be37771a58b2bc7a59339fbd76293c09d04378eeb61",
+         "url": "https://raw.githubusercontent.com/dikeckaan/zte-f50-toolkit/f8a2da288898d95c2ad140ca582e7b341da1ff19/mac-f50/vendor/fdl2-dl.bin"},
+        {"name": "custom_exec_no_verify_65012f48.bin",
+         "sha256": "3842a80777dcde859d9d235745379128442b48ff5e290ab1e1fb9e98fa073fda",
+         "url": "https://raw.githubusercontent.com/dikeckaan/zte-f50-toolkit/f8a2da288898d95c2ad140ca582e7b341da1ff19/mac-f50/vendor/custom_exec_no_verify_65012f48.bin"}
+      ]
+    }
+  },
+  "partitions": {
+    "first_stage": {"name": "splloader", "bytes": 262144},
+    "critical": [
+      "splloader", "prodnv", "miscdata", "persist", "ztecfg", "ztepersist", "calinv", "isedata",
+      "nr_fixnv1_a", "nr_fixnv1_b", "nr_fixnv2_a", "nr_fixnv2_b", "nr_deltanv_a", "nr_deltanv_b",
+      "nr_phy_a", "nr_phy_b", "uboot_a", "uboot_b", "sml_a", "sml_b", "trustos_a", "trustos_b",
+      "teecfg_a", "teecfg_b", "vbmeta_a", "vbmeta_b", "misc"
+    ],
+    "identity": ["prodnv", "miscdata"],
+    "never_write": ["calinv", "nr_runtimenv1", "nr_runtimenv2"],
+    "not_in_read_all": ["blackbox", "cache", "userdata"],
+    "restore_last": ["super", "metadata", "userdata", "splloader", "misc"]
+  },
+  "adb": {"serial": "192.168.0.1:5555"}
+}
