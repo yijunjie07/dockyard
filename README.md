@@ -32,7 +32,8 @@
 | ZTE F50 (MU300) | Unisoc UMS9620 (T760) | ✓ | ✓ | experimental |
 
 Each device is one JSON file in [`devices/`](devices/README.md). Adding a device is mostly adding a profile —
-then testing backup → check → restore on real hardware.
+then testing backup → check → restore on real hardware. See **[Adding a device](docs/adding-a-device.md)**; the app
+shows a device's status (experimental / backup verified / verified).
 
 ### Requirements
 
@@ -50,7 +51,8 @@ open Dockyard.app
 ```
 
 The build clones `spd_dump` at a pinned commit and downloads the device files listed in `devices/*.json`, checking each
-SHA-256. Neither is committed to this repository.
+SHA-256. Neither is committed to this repository. `DOCKYARD_SPD_COMMIT=<commit> zsh build-app.sh` builds with another
+`spd_dump` version; Dockyard handles both the pinned one and the 2026 releases.
 
 ### Connecting
 
@@ -114,6 +116,7 @@ download mode, so restore writes B before A and verifies both; if only B differs
 | Path | What |
 |---|---|
 | `dockyard.py` | Engine the app runs in the background: backup / restore / check (Python 3.9 stdlib only; JSON lines to the app) |
+| `spd_backend.py` | The only code that talks to `spd_dump`; another chip family would get another backend |
 | `devices/*.json` | One profile per device |
 | `app/*.swift` | Mac app (SwiftUI) |
 | `build-app.sh` | Builds `Dockyard.app` from source (`--test` runs the tests first) |
@@ -156,6 +159,7 @@ Dockyard is not affiliated with ZTE or Unisoc.
 | 中兴 F50（MU300） | 紫光展锐 UMS9620（T760） | ✓ | ✓ | 实验阶段 |
 
 每种设备是 [`devices/`](devices/README.md) 里的一个 JSON 文件。加新设备主要是加配置，再在真机上把 备份 → 校验 → 还原 走一遍。
+见 **[适配新设备](docs/adding-a-device.md)**；App 里会显示设备的验证程度（实验性 / 只验证过备份 / 已验证）。
 
 ### 需要
 
@@ -173,6 +177,7 @@ open Dockyard.app
 ```
 
 编译时会按固定版本下载 `spd_dump` 源码，并按 `devices/*.json` 下载设备要用的文件、核对 SHA-256。这两样都不放进仓库。
+`DOCKYARD_SPD_COMMIT=<提交> zsh build-app.sh` 可以用别的 `spd_dump` 版本编译；Dockyard 同时兼容固定的旧版和 2026 年的新版。
 
 ### 连接
 
@@ -230,6 +235,7 @@ open Dockyard.app
 | 路径 | 内容 |
 |---|---|
 | `dockyard.py` | App 在后台运行的备份 / 还原 / 校验程序（只用 Python 3.9 标准库，用一行行 JSON 和 App 通信） |
+| `spd_backend.py` | 唯一和 `spd_dump` 打交道的代码；以后别的芯片再加别的后端 |
 | `devices/*.json` | 每种设备一份配置 |
 | `app/*.swift` | Mac App（SwiftUI） |
 | `build-app.sh` | 从源码编译 `Dockyard.app`（`--test` 先跑测试） |

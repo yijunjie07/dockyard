@@ -4,7 +4,7 @@
 S=$(cd "$(dirname "$0")/.." && pwd)
 T=$(mktemp -d "${TMPDIR:-/tmp}/dockyardtest.XXXXXX")
 trap 'rm -rf "$T"' EXIT
-mkdir -p $T/tool && cp -R $S/dockyard.py $S/devices $T/tool/
+mkdir -p $T/tool && cp -R $S/dockyard.py $S/spd_backend.py $S/devices $T/tool/
 TOOL=$T/tool/dockyard.py
 python3 -I $S/test/mkdev.py $T/dev >/dev/null
 printf '#!/bin/sh\nexec python3 -I %s/test/fake_spd_dump.py "$@"\n' "$S" > $T/spd; chmod +x $T/spd
@@ -162,5 +162,56 @@ ok "$(grep -c '没完成的系统更新' $T/last.out)" 1 "提醒最好等更新�
 B5=$(ls -dt $T/backups/zte-f50/*/ | head -1)
 ok "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]+"/backup.json"))["system"]["pending_update"])' $B5)" True "backup.json 记下了"
 setmerge 0; B=$BSAVE
+echo "26 新版 spd_dump（模拟）：文件名不带 .bin、签名镜像截短"
+rc=$(FAKE_NEW=1 run '\n' backup --no-userdata); ok $rc 0 "新版也能备份"
+BN=$(ls -dt $T/backups/zte-f50/*/ | head -1); BN=${BN%/}
+ok "$(ls $BN/img | grep -c -v '\.bin$')" 0 "读出的文件统一成 .bin"
+ok "$(python3 -I -c 'import os,sys; print(os.path.getsize(sys.argv[1]+"/img/uboot_a.bin") < 1048576)' $BN)" True "签名镜像被截短，备份照样算完整"
+ok "$([ -e $BN/sprdpart ] && echo 有 || echo 没有)" 没有 "没留下 sprdpart"
+ok "$(ls $T/tool | grep -c partition.xml)" 0 "没往程序目录里写 partition.xml"
+rc=$(FAKE_NEW=1 run '还原\n\n' restore "$B4" --no-userdata); ok $rc 0 "新版还原旧备份"
+ok "$(grep -o '写入 0 个' $T/last.out)" "写入 0 个" "签名镜像只比前面那段：一样，什么都没写"
+corrupt uboot_a; rc=$(run '还原\n\n' restore "$BN" --no-userdata); ok $rc 0 "旧版还原新备份"
+ok "$(grep -o '写入 1 个：uboot_a' $T/last.out)" "写入 1 个：uboot_a" "只写回改坏的 uboot_a"
+echo "27 NV 文件结构坏了就不写"
+mkdir -p $T/nvbad && cp -R "$BN" $T/nvbad/20990202-000000; NB=$T/nvbad/20990202-000000
+python3 -I - "$NB" <<'PY2'
+import hashlib, struct, sys
+d = sys.argv[1]; f = d + "/img/nr_fixnv1_a.bin"
+b = bytearray(open(f, "rb").read()); b[6:8] = struct.pack("<H", 0)      # 第一条的长度改成 0
+open(f, "wb").write(bytes(b))
+h = hashlib.sha256(bytes(b)).hexdigest()
+out = ["%s  img/nr_fixnv1_a.bin" % h if l.endswith("img/nr_fixnv1_a.bin") else l for l in open(d + "/SHA256SUMS").read().splitlines()]
+open(d + "/SHA256SUMS", "w").write("\n".join(out) + "\n")
+PY2
+corrupt nr_fixnv2_a
+rc=$(run '还原\n\n' restore "$NB" --no-userdata); ok $rc 1 "停下来"
+ok "$(grep -c 'NV 文件结构有问题' $T/last.out)" 1 "说明原因"
+ok "$(python3 -I -c 'import sys; a=open(sys.argv[1]+"/nr_fixnv2_a.img","rb").read()[512:]; b=open(sys.argv[2]+"/img/nr_fixnv1_a.bin","rb").read(); print("没写" if a[:len(b)]!=b else "写了")' $T/dev $BN)" 没写 "设备上的 NV 没被动过"
+rc=$(run '还原\n\n' restore "$BN" --no-userdata); ok $rc 0 "用好的备份还原就正常"
+echo "28 短接模式下新版默认打开强制写入：Dockyard 要关掉"
+mkdir -p $T/tool/vendor/zte-f50; for f in fdl1-dl.bin fdl2-dl.bin custom_exec_no_verify_65012f48.bin; do echo x > $T/tool/vendor/zte-f50/$f; done
+rm -f $T/dev/.wforce; corrupt boot_a
+rc=$(FAKE_NEW=1 run '还原\n\n' restore "$BN" --brom --no-userdata); ok $rc 0 "短接模式还原"
+ok "$(grep -o '写入 1 个：boot_a' $T/last.out)" "写入 1 个：boot_a" "确实写了 A 槽分区"
+ok "$([ -e $T/dev/.wforce ] && echo 用了 || echo 没用)" 没用 "没有用“改分区表”的强制写入"
+# 对照：同样的写入如果不发 g_w_force 0，模拟的新版会用强制写入（证明上面这项测得到）
+mkdir -p $T/ctl && echo x > $T/ctl/custom_exec_no_verify_65012f48.bin
+ok "$(cd $T/ctl && printf 'g_w_force 1\nw boot_a %s\nreset\n' "$BN/img/boot_a.bin" | FAKE_NEW=1 python3 -I $S/test/fake_spd_dump.py exec_addr 0x1 exec >/dev/null 2>&1; [ -e $T/dev/.wforce ] && echo 用了 || echo 没用)" 用了 "对照组：不关就会用"
+rm -f $T/dev/.wforce
+rm -rf $T/tool/vendor
+echo "29 连上后核对设备型号"
+python3 -I - $T <<'PY2'
+import json, sys
+T = sys.argv[1]
+d = json.load(open(T + "/tool/devices/zte-f50.json"))
+d["id"], d["name"], d["short_name"] = "other-dev", "Other Device", "OD"
+d["partitions"]["critical"] = d["partitions"]["critical"] + ["no_such_part"]
+json.dump(d, open(T + "/tool/devices/other-dev.json", "w"))
+PY2
+rc=$(run '\n' backup --device other-dev --no-userdata); ok $rc 1 "缺分区就停"
+ok "$(grep -c '配置对不上' $T/last.out)" 1 "提示可能选错了设备"
+ok "$(ls $T/backups/other-dev 2>/dev/null | wc -l | n)" 0 "没留下备份"
+rm -f $T/tool/devices/other-dev.json
 echo "通过 $pass 个，失败 $fail 个"
 [ $fail = 0 ]

@@ -11,6 +11,7 @@ then testing backup → check → restore on real hardware before calling it sup
 | `id` | Folder name for backups and `vendor/<id>/`; `--device <id>` · 备份目录名、`--device` 的值 |
 | `name`, `short_name` | Shown in the app and messages · 界面和提示里显示的名字 |
 | `soc`, `aliases` | Informational · 仅供参考 |
+| `status` | `experimental` (not yet run on real hardware), `backup-verified` (a real backup worked), `verified` (backup and restore both worked on real hardware) · 验证程度：实验性 / 只验证过备份 / 已验证 |
 | `userdata_note` | What userdata holds on this device (shown next to the checkbox) · userdata 里有什么 |
 | `connect.<mode>.args` | `spd_dump` arguments up to the `FDL2 >` prompt. Modes: `direct` (no disassembly), `brom` (BootROM, test-point short). `{vendor}` → `vendor/<id>` · 连接参数 |
 | `connect.<mode>.cwd` | Working directory for `spd_dump` (optional) · 工作目录（可选） |

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """造一台假 F50：分区名和顺序照真机（/dev/block/by-name），大小缩成 1~4 MiB 方便测试。
-misc 和 boot 照真机的格式：misc 是 AOSP 布局（当前槽 _a、没有未完成的更新），boot 是 v4 镜像头（13.0.0，补丁 2025-01）"""
+misc 和 boot 照真机的格式：misc 是 AOSP 布局（当前槽 _a、没有未完成的更新），boot 是 v4 镜像头（13.0.0，补丁 2025-01）；
+fixnv 是真实的 NV 条目格式（nv1、nv2 一样）；splloader、uboot、sml、trustos、teecfg 开头是展锐签名头 DHTB（镜像 64 KiB，后面是填充）"""
 import json, os, struct, sys
 dev = sys.argv[1]
 os.makedirs(dev, exist_ok=True)
@@ -30,4 +31,22 @@ for n in ("boot_a", "boot_b"):
     b[16:20] = struct.pack("<I", (13 << 25) | ((2025 - 2000) << 4) | 1)
     b[40:44] = struct.pack("<I", 4)
     open(os.path.join(dev, n + ".img"), "wb").write(bytes(b))
+for n in ("splloader", "uboot_a", "uboot_b", "sml_a", "sml_b", "trustos_a", "trustos_b", "teecfg_a", "teecfg_b"):
+    p = os.path.join(dev, n + ".img")
+    b = bytearray(open(p, "rb").read())
+    b[0:4] = b"DHTB"
+    b[48:52] = struct.pack("<I", 64 * 1024)
+    open(p, "wb").write(bytes(b))
+for slot in ("_a", "_b"):
+    body = bytearray(b"\0\0\0\0")
+    for k in range(30):
+        data = os.urandom(8 + k * 5)
+        body += struct.pack("<HH", k + 1, len(data)) + data
+        while len(body) % 4:
+            body += b"\0"
+    body += b"\xff\xff" + b"\0" * 6
+    img = os.urandom(512) + bytes(body)
+    img += b"\xff" * (1048576 - len(img))
+    for n in ("nr_fixnv1" + slot, "nr_fixnv2" + slot):
+        open(os.path.join(dev, n + ".img"), "wb").write(img)
 print(dev, len(layout), "partitions")

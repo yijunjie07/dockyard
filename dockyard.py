@@ -44,6 +44,9 @@ import time
 import xml.etree.ElementTree as ET
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import spd_backend  # noqa: E402  和设备通信的部分（展锐 spd_dump）；以后别的芯片再加别的后端
+from spd_backend import SpdError  # noqa: E402
 # App 包里：Contents/Resources/dockyard.py 和 Contents/MacOS/spd_dump
 SPD = os.environ.get("DOCKYARD_SPD") or os.path.normpath(os.path.join(HERE, "..", "MacOS", "spd_dump"))
 DEVICES = os.path.join(HERE, "devices")
@@ -54,8 +57,6 @@ DEFAULT_ROOT = os.environ.get("DOCKYARD_BACKUPS") or os.path.expanduser("~/Docky
 # extra_backups 在 App 里单独打开过的备份目录
 LOG_DIR = os.environ.get("DOCKYARD_LOGS") or os.path.expanduser("~/Library/Logs/Dockyard")   # 备份位置不能写时放日志
 CONFIG = os.environ.get("DOCKYARD_CONFIG") or os.path.expanduser("~/Library/Application Support/Dockyard/config.json")
-PROMPT = b"FDL2 >"
-CONFIRM = b'to confirm the "'
 DONE_MARK = "backup.json"          # 备份完整、校验通过才写这个文件
 INCOMPLETE = "INCOMPLETE.txt"      # 没做完的备份：写明缺了什么
 MODE_NAME = {"direct": "直连", "brom": "BootROM（短接）"}
@@ -84,6 +85,8 @@ class Device:
         self.data_group = p.get("data_group", ["userdata", "metadata"])  # 要么一起还原，要么都不动
         self.misc = p.get("misc", "misc")                      # AOSP 布局：recovery 命令、槽位、系统更新状态
         self.boot = p.get("boot", "boot")                      # boot 镜像头里有系统版本和安全补丁
+        # 验证程度：verified 真机备份和还原都验证过；backup-verified 只验证过备份；experimental 还没在真机上验证
+        self.status = d.get("status", "experimental")
 
     def connect_args(self, mode):
         """spd_dump 的连接参数和工作目录；{vendor} 换成 vendor/<ID>"""
@@ -196,20 +199,9 @@ def ask(msg, aid="", **extra):
         return ""
 
 
-# 正在跑的 spd_dump：不管怎么退出（出错、取消、被 App 结束）都要关掉它，
-# 否则它读到标准输入结束会一直空转，占满一个 CPU 核
-_sessions = set()
-
-
-_aliases = []    # spd_alias 建的临时目录
-
-
 def _cleanup():
-    for s in list(_sessions):
-        s.kill()
-    for d in _aliases:
-        shutil.rmtree(d, ignore_errors=True)
-    del _aliases[:]
+    """不管怎么退出（出错、取消、被 App 结束）都要关掉 spd_dump、删掉临时目录"""
+    spd_backend.cleanup()
 
 
 WRITING = False   # 还原的比对/写入/核对阶段：取消要等当前分区做完再停
@@ -274,19 +266,6 @@ def human(n):
         if n < 1024 or unit == "GiB":
             return ("%.1f %s" % (n, unit)) if unit != "B" else "%d B" % n
         n /= 1024.0
-
-
-def spd_alias(real):
-    """给 spd_dump 用的路径。它的命令按空格分词、每个参数最长 383 字节，移动硬盘的路径常常带空格，
-    中文一个字又占 3 字节，所以在临时目录里建一个没有空格的短符号链接，指向真正的目录"""
-    base = tempfile.mkdtemp(prefix="dy")
-    if re.search(r"\s", base) or len(base) > 200:
-        shutil.rmtree(base, ignore_errors=True)
-        base = tempfile.mkdtemp(prefix="dy", dir="/tmp")
-    _aliases.append(base)
-    link = os.path.join(base, "d")
-    os.symlink(os.path.abspath(real), link)
-    return link
 
 
 def volume_of(path):
@@ -434,148 +413,45 @@ def device_info():
 
 
 # ---------------------------------------------------------------- spd_dump 会话
-class SpdError(Exception):
-    pass
+def _spd_output(b):
+    """spd_dump 的输出：App 里作为日志事件，终端里直接打印"""
+    if GUI:
+        emit("log", text=b.decode("utf-8", "replace"))
+    else:
+        sys.stdout.write(b.decode("utf-8", "replace"))
+        sys.stdout.flush()
 
 
-class Session:
-    """一个 spd_dump 交互会话。命令发出去之后，等下一个 "FDL2 >" 出现就算这条做完了。"""
+def new_backend(mode, log_path):
+    """这台设备用哪个后端和设备通信。目前只有展锐的 spd_dump"""
+    args, cwd = DEV.connect_args(mode)
+    files = []
+    if os.path.abspath(cwd) == os.path.abspath(DEV.vendor) and os.path.isdir(DEV.vendor):
+        files = [os.path.join(DEV.vendor, f) for f in sorted(os.listdir(DEV.vendor)) if not f.startswith(".")]
+    return spd_backend.SpdBackend(SPD, args, files, log_path, on_output=_spd_output)
 
-    KEEP = 1 << 20   # 只留最近 1 MiB 输出在内存里，完整的在日志文件
 
-    def __init__(self, mode, log_path):
-        self.mode = mode
-        self.log = open(log_path, "ab")
-        self.buf = bytearray()
-        self.total = 0           # 从开始到现在一共收到多少字节（buf 是它的末尾）
-        self.prompts = 0
-        self.confirms = 0
-        self.lock = threading.Condition()
-        self.proc = None
-        self.quiet = False
-        self.stuck = False
+def same_content(cur, bak, bak_hash):
+    """设备上读出来的 cur 和备份文件 bak 是不是一样。新版 spd_dump（或别的工具）会把签名镜像截到镜像本身的长度，
+    所以长度不同、而短的那个是签名镜像时，只比前面那一段"""
+    a, b = os.path.getsize(cur), os.path.getsize(bak)
+    if a == b:
+        return sha256(cur) == bak_hash
+    short = cur if a < b else bak
+    if not spd_backend.is_signed_image(short):
+        return False
+    n = min(a, b)
+    return sha256(cur, n) == sha256(bak, n)
 
-    def _reader(self):
-        fd = self.proc.stdout.fileno()
-        while True:
-            try:
-                b = os.read(fd, 65536)
-            except OSError:
-                b = b""
-            if not b:
-                break
-            self.log.write(b)
-            self.log.flush()
-            if GUI:
-                emit("log", text=b.decode("utf-8", "replace"))
-            elif not self.quiet:
-                sys.stdout.write(b.decode("utf-8", "replace"))
-                sys.stdout.flush()
-            with self.lock:
-                # 提示符可能被切在两块之间：拿上一块的末尾拼起来再数
-                edge = bytes(self.buf[-(len(PROMPT) - 1):]) if self.buf else b""
-                self.prompts += (edge + b).count(PROMPT) - edge.count(PROMPT)
-                # 停在 FDL1/BROM 提示符 = 没进到 FDL2，不用再等
-                if not self.prompts and (b"FDL1 >" in edge + b or b"BROM >" in edge + b):
-                    self.stuck = True
-                edge = bytes(self.buf[-(len(CONFIRM) - 1):]) if self.buf else b""
-                self.confirms += (edge + b).count(CONFIRM) - edge.count(CONFIRM)
-                self.buf += b
-                self.total += len(b)
-                if len(self.buf) > 2 * self.KEEP:
-                    del self.buf[:-self.KEEP]
-                self.lock.notify_all()
-        with self.lock:
-            self.lock.notify_all()
 
-    def since(self, start):
-        """start 之后收到的输出（太早的已经丢了，就从内存里最早的开始）"""
-        first = self.total - len(self.buf)
-        return bytes(self.buf[max(0, start - first):]).decode("utf-8", "replace")
-
-    def start(self):
-        precheck(self.mode)
-        args, cwd = DEV.connect_args(self.mode)
-        # 工作目录由设备配置给出：BootROM 模式有的文件 spd_dump 按名字从当前目录找
-        self.proc = subprocess.Popen([SPD] + args, cwd=cwd, stdin=subprocess.PIPE,
-                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
-        _sessions.add(self)
-        threading.Thread(target=self._reader, daemon=True).start()
-        # --wait 300：等设备插上最多 5 分钟，再给加载 FDL 留一分钟
-        if not self._wait_prompt(1, 400):
-            out = self.tail()
-            self.kill()
-            raise SpdError("没有连上下载模式。\n--- spd_dump 最后的输出 ---\n" + out)
-
-    def _wait_prompt(self, target, timeout):
-        end = time.time() + timeout
-        with self.lock:
-            while self.prompts < target:
-                if self.stuck:
-                    return False
-                if self.proc.poll() is not None and self.prompts < target:
-                    # 进程已经退出；把管道里剩下的读完再判断
-                    self.lock.wait(0.3)
-                    return self.prompts >= target
-                left = end - time.time()
-                if left <= 0:
-                    return False
-                self.lock.wait(min(left, 1.0))
-        return True
-
-    def tail(self, n=1500):
-        with self.lock:
-            return self.buf[-n:].decode("utf-8", "replace")
-
-    def cmd(self, line, timeout=7200, confirm=False, soft=False):
-        """发一条命令，等它做完。confirm=True 时遇到 spd_dump 的 y/n 确认自动答 y（读 userdata 会问）。
-        soft=True：输出里有报错也不中止（r all 读不了某个分区时继续读别的，事后按文件核对）。"""
-        if self.proc.poll() is not None:
-            raise SpdError("spd_dump 已经退出（设备断开了？）\n" + self.tail())
-        with self.lock:
-            start = self.total
-            target = self.prompts + 1
-            confirms = self.confirms
-        self.proc.stdin.write((line + "\n").encode())
-        self.proc.stdin.flush()
-        if confirm:
-            end = time.time() + 60
-            with self.lock:
-                while self.confirms <= confirms and self.prompts < target and time.time() < end:
-                    self.lock.wait(0.5)
-                need = self.confirms > confirms
-            if need:
-                self.proc.stdin.write(b"y\n")
-                self.proc.stdin.flush()
-        if not self._wait_prompt(target, timeout):
-            raise SpdError("命令没有做完：%s\n%s" % (line, self.tail()))
-        with self.lock:
-            out = self.since(start)
-        bad = re.search(r"(failed|timeout reached|unexpected|part not exist|blacklist|broken NV|"
-                        r"Partition table not available|FDL NOT READY|incompatible)", out, re.I)
-        if bad and not soft:
-            raise SpdError("命令出错：%s\n%s" % (line, out[-1500:]))
-        return out
-
-    def reset(self):
-        """让设备正常重启；reset 成功后 spd_dump 自己退出"""
-        try:
-            if self.proc.poll() is None:
-                self.proc.stdin.write(b"reset\n")
-                self.proc.stdin.flush()
-                self.proc.wait(timeout=30)
-        except Exception:
-            pass
-        self.kill()
-
-    def kill(self):
-        _sessions.discard(self)
-        if self.proc and self.proc.poll() is None:
-            self.proc.kill()
-            try:
-                self.proc.wait(timeout=5)
-            except Exception:
-                pass
+def check_profile(xml):
+    """连上以后先核对：设备配置要求的分区，这台设备上都有。对不上多半是选错了设备"""
+    have = {n for n, _ in parse_xml(xml)}
+    need = (set(DEV.critical) | set(DEV.identity)) - {DEV.first_stage["name"]}
+    missing = sorted(need - have)
+    if missing:
+        raise SpdError("这台设备的分区和「%s」的配置对不上，缺少：%s。是不是选错了设备？还什么都没读。"
+                       % (DEV.name, "、".join(missing)))
 
 
 def precheck(mode):
@@ -589,6 +465,7 @@ def precheck(mode):
 
 def connect(mode, log_path):
     """反复尝试直到连上。直连模式偶尔要试好几次（官方工具也这么说）。"""
+    precheck(mode)
     attempt = 0
     while True:
         attempt += 1
@@ -611,7 +488,7 @@ def connect(mode, log_path):
             say("=" * 60)
             ask("准备好了按回车……")
         stage("wait", "等 %s 插上（最多 5 分钟）" % DEV.short)
-        s = Session(mode, log_path)
+        s = new_backend(mode, log_path)
         try:
             s.start()
             say("✓ 已进入下载模式（FDL2）")
@@ -671,25 +548,21 @@ def _backup(out, img, chk, stamp, mode, want_userdata):
     say("备份会存到：%s" % out)
     say("期间 %s 不能上网%s。" % (DEV.short, "，带 userdata 大约要半小时以上" if want_userdata else ""))
 
-    a = spd_alias(out)       # 给 spd_dump 的路径：没有空格、足够短
     s = connect(mode, os.path.join(out, "spd_dump.log"))
     t0 = time.time()
     watcher = None
     try:
-        # 设了 path 之后 spd_dump 的输出文件都只取文件名、放进 path 目录
-        s.cmd("path " + a)
-        ptable = ptable_sizes(s.cmd("partition_list partition.xml", timeout=120))
-        s.cmd("path " + os.path.join(a, "img"))
+        ptable = ptable_sizes(s.partition_table(out))
+        check_profile(os.path.join(out, "partition.xml"))
         watcher = DirProgress([img, chk], backup_total(ptable, want_userdata)) if GUI else None
         stage("read", "读取全部分区（不含 userdata/cache/blackbox）")
-        s.cmd("r all", soft=True)   # 个别分区读不了也读完别的；缺什么下面按文件核对时列出来
+        s.read_all(img)            # 个别分区读不了也读完别的；缺什么下面按文件核对时列出来
         if want_userdata:
             stage("userdata", "读取 userdata（20 GiB，比较久）")
-            s.cmd("r userdata", confirm=True, timeout=6 * 3600)
+            s.read_userdata(img)
         stage("recheck", "关键分区再读一遍，和第一遍比对")
-        s.cmd("path " + os.path.join(a, ".check"))
         for p in DEV.critical:
-            s.cmd("r " + p)
+            s.read(p, chk)
     except SpdError as e:
         s.kill()
         open(os.path.join(out, INCOMPLETE), "w").write(str(e))
@@ -778,7 +651,8 @@ def verify_new_backup(out, info, want_userdata):
         # 少 512 字节；还原时它也按这个格式写 NV，所以原样保存
         if want is not None and "nv1" in n:
             want -= 512
-        if want is not None and real != want:
+        # 签名镜像（DHTB 开头）新版 spd_dump 只读镜像本身，比分区短是正常的
+        if want is not None and real != want and not (real < want and spd_backend.is_signed_image(f)):
             problems.append("%s：大小 %d，应为 %d" % (n, real, want))
     stage("hash", "在电脑上计算校验值（不用再连着设备）")
     sums = {}
@@ -794,7 +668,7 @@ def verify_new_backup(out, info, want_userdata):
     for n in DEV.critical:
         a = os.path.join(img, n + ".bin")
         b = os.path.join(chk, n + ".bin")
-        if n in sums and os.path.exists(b) and sha256(b) != sums[n]:
+        if n in sums and os.path.exists(b) and not same_content(b, a, sums[n]):
             problems.append("%s：两次读出来不一样（连接不稳？）" % n)
     shutil.rmtree(chk, ignore_errors=True)
     total = sum(os.path.getsize(os.path.join(img, n + ".bin")) for n in sums)
@@ -861,8 +735,7 @@ def precheck_restore(s, tmp, img, restore_data):
     """认完机器、写任何东西之前的检查：设备上有没有没完成的系统更新、备份的 misc 有没有待执行的
     recovery 命令、备份的系统是不是比设备现在的旧。用户不输入“继续”就停，什么都不写"""
     def read_dev(n):
-        s.cmd("r " + n)
-        return os.path.join(tmp, n + ".bin")
+        return s.read(n, tmp)
 
     f = read_dev(DEV.misc)
     cur = read_misc(f)
@@ -940,21 +813,19 @@ def restore(out, mode, want_userdata, dry_run, want_dev=None):
         say("备份所在的位置不能写入，日志放在 %s" % logdir)
     shutil.rmtree(tmp, ignore_errors=True)
     os.makedirs(tmp)
-    at, ai = spd_alias(tmp), spd_alias(img)     # 给 spd_dump 的路径：没有空格、足够短
     s = connect(mode, os.path.join(logdir, "restore-%s.log" % time.strftime("%Y%m%d-%H%M%S")))
     report = {"same": [], "written": [], "mismatch": [], "held": held}
     global WRITING
     try:
         stage("identify", "核对分区表，确认是同一台 " + DEV.short)
-        s.cmd("path " + at)
+        s.partition_table(tmp)
         cur_xml = os.path.join(tmp, "partition.xml")
-        s.cmd("partition_list partition.xml", timeout=120)
         if parse_xml(cur_xml) != parse_xml(os.path.join(out, "partition.xml")):
             raise SpdError("这台设备的分区表和备份里的不一样，停止（不是同一型号/布局？）。什么都没写。")
         # 认机器：设备专属分区和备份不一样，多半不是同一台
         for n in DEV.identity:
-            s.cmd("r " + n)
-            if sha256(os.path.join(tmp, n + ".bin")) != sums["img/%s.bin" % n]:
+            f = s.read(n, tmp)
+            if not same_content(f, os.path.join(img, n + ".bin"), sums["img/%s.bin" % n]):
                 say("\n⚠ %s 和备份不一样：这个备份可能不是这台 %s 的，或者它本身坏了。" % (n, DEV.short))
                 if ask("%s 和备份不一样：这个备份可能不是这台 %s 的，或者它本身坏了。\n"
                        "确定还要继续写入，请输入 继续：" % (n, DEV.short), "identity", part=n).strip() != "继续":
@@ -965,9 +836,8 @@ def restore(out, mode, want_userdata, dry_run, want_dev=None):
         def same(n):
             if n == "userdata":
                 return False
-            s.cmd("r " + n)
-            f = os.path.join(tmp, n + ".bin")
-            ok = sha256(f) == sums["img/%s.bin" % n]
+            f = s.read(n, tmp)
+            ok = same_content(f, os.path.join(img, n + ".bin"), sums["img/%s.bin" % n])
             os.remove(f)
             return ok
 
@@ -986,7 +856,7 @@ def restore(out, mode, want_userdata, dry_run, want_dev=None):
             check_stop()
             progress(i=i, n=len(order), part=n, step="write")
             report["in_progress"] = n
-            s.cmd("w %s %s" % (n, os.path.join(ai, n + ".bin")), timeout=6 * 3600)
+            s.write(n, os.path.join(img, n + ".bin"), timeout=6 * 3600)
             del report["in_progress"]
             report["written"].append(n)
             say("%s 已写入" % n)
@@ -1001,7 +871,7 @@ def restore(out, mode, want_userdata, dry_run, want_dev=None):
             if n != "userdata" and not same(n):
                 say("%s 不一致，重写一次" % n)
                 report["in_progress"] = n
-                s.cmd("w %s %s" % (n, os.path.join(ai, n + ".bin")), timeout=3600)
+                s.write(n, os.path.join(img, n + ".bin"), timeout=3600)
                 del report["in_progress"]
                 rewrote = True
         if rewrote:
@@ -1018,8 +888,7 @@ def restore(out, mode, want_userdata, dry_run, want_dev=None):
             n = min(64 << 20, size)
             for off in sorted({0, (size // 2) & ~0xFFFFF, size - n}):
                 check_stop()
-                part = os.path.join(tmp, "ud.bin")
-                s.cmd("read_part userdata %d %d ud.bin" % (off, n), confirm=True)
+                part = s.read_range("userdata", off, n, tmp, "ud.bin")
                 if sha256(part) != sha256_range(f, off, n):
                     report["mismatch"].append("userdata@%d" % off)
                 os.remove(part)
@@ -1093,7 +962,8 @@ def restore(out, mode, want_userdata, dry_run, want_dev=None):
 def list_devices():
     for d in load_devices().values():
         modes = "、".join(MODE_NAME.get(m, m) for m in d.connect)
-        say("%-12s %s（%s）  连接方式：%s" % (d.id, d.name, d.raw.get("soc", ""), modes))
+        level = {"verified": "已在真机验证", "backup-verified": "真机只验证过备份"}.get(d.status, "实验性，还没在真机验证")
+        say("%-12s %s（%s）  连接方式：%s  %s" % (d.id, d.name, d.raw.get("soc", ""), modes, level))
 
 
 def fetch(devs):

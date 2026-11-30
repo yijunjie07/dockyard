@@ -8,8 +8,18 @@ struct DeviceProfile: Identifiable, Hashable {
     let shortName: String
     let userdataNote: String
     let modes: [String]          // 支持的连接方式：direct（直连）、brom（BootROM，短接）
+    var status = "experimental"  // 验证程度：verified / backup-verified / experimental
 
     var supportsBrom: Bool { modes.contains("brom") }
+
+    /// 还没完整验证时给用户看的说明；已验证返回 nil
+    var statusNote: String? {
+        switch status {
+        case "verified": return nil
+        case "backup-verified": return "只在真机上验证过备份，还原还没验证。"
+        default: return "实验性：还没在真机上验证过。"
+        }
+    }
 
     // App 里在 Resources/devices；测试时跟着 DOCKYARD_TOOL 指向的源码目录
     static var dir: URL {
@@ -27,7 +37,8 @@ struct DeviceProfile: Identifiable, Hashable {
                   let id = j["id"] as? String, let name = j["name"] as? String else { return nil }
             let modes = (j["connect"] as? [String: Any]).map { Array($0.keys).sorted() } ?? ["direct"]
             return DeviceProfile(id: id, name: name, shortName: j["short_name"] as? String ?? name,
-                                 userdataNote: j["userdata_note"] as? String ?? "", modes: modes)
+                                 userdataNote: j["userdata_note"] as? String ?? "", modes: modes,
+                                 status: j["status"] as? String ?? "experimental")
         }
     }
 
