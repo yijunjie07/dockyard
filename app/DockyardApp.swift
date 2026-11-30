@@ -12,7 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         a.messageText = "还在\(r.job?.title ?? "运行")，确定退出？"
         a.informativeText = r.canCancelSafely
             ? "退出会中止这次操作。"
-            : "正在往 \(r.job?.deviceShort ?? "设备") 写入，现在退出可能让它停在半刷状态（之后重新刷回就行）。"
+            : "正在往 \(r.job?.deviceShort ?? "设备") 写入，现在退出可能让它停在半刷状态（之后重新还原就行）。"
         a.alertStyle = .warning
         a.addButton(withTitle: "继续运行")
         a.addButton(withTitle: "退出")
@@ -27,6 +27,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 struct DockyardApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
     @StateObject private var runner = Runner()
+    @StateObject private var library = Library()
 
     init() {
         // 内部自检用：Dockyard --snapshot <目录>，把几个界面状态画成 PNG 后退出
@@ -38,7 +39,7 @@ struct DockyardApp: App {
 
     var body: some Scene {
         WindowGroup("Dockyard") {
-            ContentView(runner: runner)
+            ContentView(runner: runner, library: library)
                 .onAppear { delegate.runner = runner }
         }
         .windowResizability(.contentMinSize)
@@ -59,49 +60,64 @@ enum Snapshot {
                              userdataNote: "UFI-TOOLS 设置、插件、Magisk 模块等；约 20 GiB，多 20 分钟左右",
                              modes: ["brom", "direct"])
         let other = DeviceProfile(id: "demo-x", name: "示例设备 X", shortName: "X", userdataNote: "", modes: ["direct"])
+        let home = "/Users/x/DockyardBackups"
+        func item(_ root: String, _ stamp: String, complete: Bool = true, problem: String? = nil, bytes: Int64,
+                  parts: Int, userdata: Bool, mode: String = "direct", seconds: Int, extra: Bool = false,
+                  missing: Bool = false) -> BackupItem {
+            BackupItem(device: "zte-f50", stamp: stamp, url: URL(fileURLWithPath: "\(root)/zte-f50/\(stamp)"),
+                       complete: complete, problem: problem, bytes: bytes, partitions: parts, userdata: userdata,
+                       mode: mode, firmware: complete ? "F50_FLYMODEM_ZYV1.0.0B09" : nil, seconds: seconds,
+                       extra: extra, missing: missing)
+        }
         let demoBackups = [
-            BackupItem(device: "zte-f50", stamp: "20261130-150212", url: URL(fileURLWithPath: "/tmp"), complete: true,
-                       problem: nil, bytes: 27_400_000_000, partitions: 74, userdata: true, mode: "direct",
-                       firmware: "F50_FLYMODEM_ZYV1.0.0B09", seconds: 1980),
-            BackupItem(device: "zte-f50", stamp: "20261130-142233", url: URL(fileURLWithPath: "/tmp"), complete: false,
-                       problem: "isedata：文件不存在", bytes: 5_100_000_000, partitions: 0, userdata: false,
-                       mode: "direct", firmware: nil, seconds: 0),
-            BackupItem(device: "zte-f50", stamp: "20261128-090010", url: URL(fileURLWithPath: "/tmp"), complete: true,
-                       problem: nil, bytes: 6_050_000_000, partitions: 73, userdata: false, mode: "brom",
-                       firmware: "F50_FLYMODEM_ZYV1.0.0B09", seconds: 640),
+            item(home, "20261130-150212", bytes: 27_400_000_000, parts: 74, userdata: true, seconds: 1980),
+            item(home, "20261130-142233", complete: false, problem: "isedata：文件不存在", bytes: 5_100_000_000,
+                 parts: 0, userdata: false, seconds: 0),
+            item(home, "20261128-090010", bytes: 6_050_000_000, parts: 73, userdata: false, mode: "brom", seconds: 640),
         ]
+        let multiLocation = Library(demo: [
+            item("/Volumes/备份盘/DockyardBackups", "20261201-210500", bytes: 27_500_000_000, parts: 74, userdata: true, seconds: 2040),
+            demoBackups[0],
+            item("/Users/x/Downloads/别人发我的", "20261120-080000", bytes: 6_000_000_000, parts: 73, userdata: false,
+                 seconds: 610, extra: true),
+            item("/Volumes/旧U盘/备份", "20261015-120000", complete: false, problem: "所在磁盘没有连接", bytes: 0, parts: 0,
+                 userdata: false, seconds: 0, extra: true, missing: true),
+        ], offline: [URL(fileURLWithPath: "/Volumes/旧移动硬盘/DockyardBackups")], current: "/Volumes/备份盘/DockyardBackups")
+        let none = Library(demo: [])
         func runner(_ f: (Runner) -> Void) -> Runner { let r = Runner(); f(r); return r }
+        func running(_ f: (Runner) -> Void) -> AnyView { AnyView(ContentView(runner: runner(f), library: none)) }
         let backup = Job.backup(f50, userdata: true, brom: false)
         let states: [(String, AnyView)] = [
-            ("1-home", AnyView(ContentView(runner: Runner(), backups: demoBackups, devices: [f50]))),
-            ("2-home-empty", AnyView(ContentView(runner: Runner(), backups: [], devices: [f50]))),
-            ("3-plug", AnyView(ContentView(runner: runner { $0.job = backup; $0.stage = "connect"; $0.running = true
-                $0.ask = Ask(id: "plug", msg: "", attempt: 1, detail: "", part: "") }))),
-            ("4-wait", AnyView(ContentView(runner: runner { $0.job = backup; $0.stage = "connect"; $0.running = true; $0.waiting = true }))),
-            ("5-retry", AnyView(ContentView(runner: runner { $0.job = backup; $0.stage = "connect"; $0.running = true
+            ("1-home", AnyView(ContentView(runner: Runner(), library: Library(demo: demoBackups), devices: [f50]))),
+            ("2-home-empty", AnyView(ContentView(runner: Runner(), library: none, devices: [f50]))),
+            ("3-plug", running { $0.job = backup; $0.stage = "connect"; $0.running = true
+                $0.ask = Ask(id: "plug", msg: "", attempt: 1, detail: "", part: "") }),
+            ("4-wait", running { $0.job = backup; $0.stage = "connect"; $0.running = true; $0.waiting = true }),
+            ("5-retry", running { $0.job = backup; $0.stage = "connect"; $0.running = true
                 $0.ask = Ask(id: "retry", msg: "没有连上下载模式。 直连已经失败 3 次。可以继续重试，或者放弃后改用短接模式。",
-                             attempt: 3, detail: "Waiting for boot_diag/cali_diag/dl_diag connection (300s)\nError writing to serial port", part: "") }))),
-            ("6-reading", AnyView(ContentView(runner: runner { $0.job = backup; $0.stage = "userdata"; $0.running = true
+                             attempt: 3, detail: "Waiting for boot_diag/cali_diag/dl_diag connection (300s)\nError writing to serial port", part: "") }),
+            ("6-reading", running { $0.job = backup; $0.stage = "userdata"; $0.running = true
                 $0.stageText = "读取 userdata（20 GiB，比较久）"
                 $0.progress = Progress(done: 9_800_000_000, total: 27_300_000_000, speed: 14_200_000, eta: 1232, i: 0, n: 0, part: "userdata", step: "")
                 $0.messages = ["✓ 已进入下载模式（FDL2）"]
-                $0.log = "save dir is /Users/x/DockyardBackups/zte-f50/20261130-150212/img\nRead Part Done: super+0x0, target: 0x80000000, read: 0x80000000\n" }))),
-            ("7-restore-write", AnyView(ContentView(runner: runner {
+                $0.log = "save dir is /var/folders/x/T/dyAbc/d/img\nRead Part Done: super+0x0, target: 0x80000000, read: 0x80000000\n" }),
+            ("7-restore-write", running {
                 $0.job = .restore(demoBackups[0], userdata: true, brom: false); $0.stage = "write"; $0.running = true
                 $0.stageText = "逐个比对，不一样的写回"
-                $0.progress = Progress(done: 0, total: 0, speed: 0, eta: nil, i: 41, n: 71, part: "boot_a", step: "write") }))),
-            ("8-identity", AnyView(ContentView(runner: runner {
+                $0.progress = Progress(done: 0, total: 0, speed: 0, eta: nil, i: 41, n: 71, part: "boot_a", step: "write") }),
+            ("8-identity", running {
                 $0.job = .restore(demoBackups[0], userdata: true, brom: false); $0.stage = "identify"; $0.running = true
-                $0.ask = Ask(id: "identity", msg: "", attempt: 1, detail: "", part: "prodnv") }))),
-            ("9-done", AnyView(ContentView(runner: runner { $0.job = backup; $0.stage = "hash"
+                $0.ask = Ask(id: "identity", msg: "", attempt: 1, detail: "", part: "prodnv") }),
+            ("9-done", running { $0.job = backup; $0.stage = "hash"
                 $0.outcome = Outcome(ok: true, msg: "备份完成：74 个分区，共 25.5 GiB，用时 33 分钟", summary: "",
-                                     path: "/tmp", cancelled: false, code: 0) }))),
-            ("10-mismatch", AnyView(ContentView(runner: runner {
+                                     path: "/tmp", cancelled: false, code: 0) }),
+            ("10-mismatch", running {
                 $0.job = .restore(demoBackups[0], userdata: false, brom: false); $0.stage = "verify"
                 $0.outcome = Outcome(ok: false, msg: "读回和备份不一致：boot_b vendor_boot_b\n都是 B 槽：这台机器的下载模式写一个槽会顺带改另一个槽，B 槽成了 A 槽的副本。平时从 A 槽启动，不受影响。",
-                                     summary: "一样跳过 68 个，写入 3 个：boot_b boot_a vendor_boot_a", path: nil, cancelled: false, code: 2) }))),
+                                     summary: "一样跳过 68 个，写入 3 个：boot_b boot_a vendor_boot_a", path: nil, cancelled: false, code: 2) }),
             ("11-restore-sheet", AnyView(RestoreSheet(backup: demoBackups[0], onCancel: {}, onStart: { _, _ in }))),
-            ("12-home-multi", AnyView(ContentView(runner: Runner(), backups: demoBackups, devices: [f50, other]))),
+            ("12-home-multi", AnyView(ContentView(runner: Runner(), library: Library(demo: demoBackups), devices: [f50, other]))),
+            ("13-home-locations", AnyView(ContentView(runner: Runner(), library: multiLocation, devices: [f50]))),
         ]
         for (name, view) in states {
             for dark in [false, true] {

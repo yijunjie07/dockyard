@@ -1,7 +1,7 @@
 # Dockyard
 
 **Full-device backup and brick recovery for portable 5G hotspots on macOS — starting with the ZTE F50.**
-**在 Mac 上给随身 WiFi / 5G 热点做整机备份、变砖后刷回。第一个支持的设备是中兴 F50。**
+**在 Mac 上给随身 WiFi / 5G 热点做整机备份、变砖后还原。第一个支持的设备是中兴 F50。**
 
 [English](#english) · [中文](#中文)
 
@@ -9,7 +9,7 @@
 > **Experimental.** Every test runs against a simulated device; Dockyard has **not yet completed a backup → restore
 > cycle on real hardware**. Writing to flash memory can brick a device. Use at your own risk.
 >
-> **实验阶段。** 所有测试都是用模拟设备跑的，还**没有在真机上完整走过一次 备份 → 刷回**。往闪存里写东西有可能让设备变砖，风险自负。
+> **实验阶段。** 所有测试都是用模拟设备跑的，还**没有在真机上完整走过一次 备份 → 还原**。往闪存里写东西有可能让设备变砖，风险自负。
 
 ---
 
@@ -23,8 +23,7 @@
 - **Restore** — first checks the partition table and the partitions that identify *this* unit, then compares each
   partition with the backup, writes only the ones that differ, and reads everything back to verify.
 - **Works on a dead device** — download mode lives below Android, so a unit that no longer boots can still be restored.
-- **Mac app and command line** — a native SwiftUI app guides you through unplugging, reconnecting and retrying; the
-  same engine (`dockyard.py`) runs from the terminal.
+- **A native Mac app** — it guides you step by step through unplugging, reconnecting and retrying.
 
 ### Supported devices
 
@@ -53,18 +52,6 @@ open Dockyard.app
 The build clones `spd_dump` at a pinned commit and downloads the device files listed in `devices/*.json`, checking each
 SHA-256. Neither is committed to this repository.
 
-### Command line
-
-```sh
-zsh install.command                                   # build bin/spd_dump, download device files
-python3 dockyard.py devices                           # list supported devices
-python3 dockyard.py backup  [--device zte-f50] [--no-userdata] [--brom]
-python3 dockyard.py check   ~/DockyardBackups/zte-f50/<time>
-python3 dockyard.py restore [<backup dir>] [--no-userdata] [--brom] [--dry-run]
-```
-
-`backup.command` and `restore.command` are double-clickable wrappers that ask the same questions.
-
 ### Connecting
 
 1. Quit WeChat for Mac — it probes newly attached USB devices and can grab the hotspot.
@@ -73,14 +60,22 @@ python3 dockyard.py restore [<backup dir>] [--no-userdata] [--brom] [--dry-run]
 
 **Direct mode** (default) needs no disassembly: `spd_dump` catches the device at power-on and switches it into
 download mode using the bootloader on its own flash. It often takes a few tries.
-**BootROM mode** (`--brom`) is for when the bootloader itself is broken: open the case, short the test point while
+**BootROM mode** (*短接* in the app) is for when the bootloader itself is broken: open the case, short the test point while
 plugging in, and the chip's boot ROM loads the download-mode files from `vendor/<device>/`.
 The F50's test point location is not reliably documented — don't guess.
 
 ### Backups
 
-Stored in `~/DockyardBackups/<device>/<time>/`: `img/*.bin`, `partition.xml`, `SHA256SUMS`, `backup.json`, logs.
+Stored in `<location>/<device>/<time>/`: `img/*.bin`, `partition.xml`, `SHA256SUMS`, `backup.json`, logs.
 A backup only counts once `backup.json` exists; unfinished ones get `INCOMPLETE.txt` and cannot be restored.
+
+- **Location** — `~/DockyardBackups` by default. Pick another folder or an external drive under *保存到 → 更改…*
+  (remembered in `~/Library/Application Support/Dockyard/config.json`). Picking a whole
+  drive puts backups in its `DockyardBackups` folder. Spaces and non-ASCII names are fine. FAT32 drives are refused
+  (4 GB file limit); macOS can't write NTFS drives. Old locations stay in the list after you switch.
+- **Restoring from anywhere** — *打开其他位置的备份…* (or drag a folder into the window) adds a single backup or a
+  folder of backups. Backups on a drive that isn't plugged in are shown greyed out. A backup on a read-only drive can
+  still be restored; its logs then go to `~/Library/Logs/Dockyard`.
 
 **A backup contains the unit's IMEI and calibration data. Keep it private and never restore it onto another unit.**
 
@@ -89,17 +84,28 @@ On restore, `calinv` (calibration log) and the runtime NV partitions are not wri
 them, and the device rebuilds them at boot. Some F50 units are reported to mirror writes from slot A to slot B in
 download mode, so restore writes B before A and verifies both; if only B differs afterwards, the result says so.
 
+### Permissions
+
+- **USB** — no admin password and no driver: `spd_dump` talks to the device through libusb as a normal user.
+- **Files** — the default location in your home folder needs no permission. For a location on an external drive (or in
+  Desktop / Documents / Downloads) macOS may ask once whether Dockyard may access it; click *Allow*. You can change
+  this later in *System Settings → Privacy & Security → Files and Folders*. The app is only ad-hoc signed, so after a
+  rebuild macOS may ask again.
+- **Local network** — optional. During a backup Dockyard asks the device over adb for its model and firmware version;
+  macOS asks before allowing that. Denying it only leaves those details out of the backup.
+- **Sleep** — no permission needed. While a backup or restore runs, the Mac is kept from idle sleep (which would cut
+  the USB connection). The display may still turn off — that's fine. Closing a MacBook's lid still puts it to sleep.
+
 ### Project layout
 
 | Path | What |
 |---|---|
-| `dockyard.py` | Backup / restore / check engine (Python 3.9 stdlib only). `--gui` speaks JSON lines to the app |
+| `dockyard.py` | Engine the app runs in the background: backup / restore / check (Python 3.9 stdlib only; JSON lines to the app) |
 | `devices/*.json` | One profile per device |
 | `app/*.swift` | Mac app (SwiftUI) |
 | `build-app.sh` | Builds `Dockyard.app` from source (`--test` runs the tests first) |
-| `install.command`, `backup.command`, `restore.command` | Command-line setup and double-click wrappers |
 | `tools/make_icon.swift` | Draws the app icon |
-| `test/` | Fake `spd_dump`, fake device and three test suites (CLI, app protocol, Swift integration) |
+| `test/` | Fake `spd_dump`, fake device and three test suites (engine, app protocol, Swift integration) |
 
 ### Roadmap
 
@@ -126,9 +132,9 @@ Dockyard is not affiliated with ZTE or Unisoc.
 
 - **备份**：用数据线在展锐下载模式下读出全部分区，包括第一级引导、A/B 两个槽、基带、NV / IMEI / 校准数据、`super`，
   `userdata` 可选。每个文件记 SHA-256；IMEI、校准、引导链这些设备专属分区读两遍比对。
-- **刷回**：先核对分区表和用来认机器的分区，确认是同一台；再逐个和备份比对，只写不一样的，写完全部读回核对。
-- **开不了机也能救**：下载模式在 Android 之下，系统坏了、开不了机也能刷回。
-- **App 和命令行**：原生 SwiftUI 界面一步步提示拔电、插线、重试；同一套逻辑（`dockyard.py`）也能在终端里用。
+- **还原**：先核对分区表和用来认机器的分区，确认是同一台；再逐个和备份比对，只写不一样的，写完全部读回核对。
+- **开不了机也能救**：下载模式在 Android 之下，系统坏了、开不了机也能还原。
+- **原生 Mac App**：一步步提示拔电、插线、重试。
 
 ### 支持的设备
 
@@ -136,7 +142,7 @@ Dockyard is not affiliated with ZTE or Unisoc.
 |---|---|---|---|---|
 | 中兴 F50（MU300） | 紫光展锐 UMS9620（T760） | ✓ | ✓ | 实验阶段 |
 
-每种设备是 [`devices/`](devices/README.md) 里的一个 JSON 文件。加新设备主要是加配置，再在真机上把 备份 → 校验 → 刷回 走一遍。
+每种设备是 [`devices/`](devices/README.md) 里的一个 JSON 文件。加新设备主要是加配置，再在真机上把 备份 → 校验 → 还原 走一遍。
 
 ### 需要
 
@@ -155,51 +161,56 @@ open Dockyard.app
 
 编译时会按固定版本下载 `spd_dump` 源码，并按 `devices/*.json` 下载设备要用的文件、核对 SHA-256。这两样都不放进仓库。
 
-### 命令行
-
-```sh
-zsh install.command                                   # 编译 bin/spd_dump，下载设备文件
-python3 dockyard.py devices                           # 列出支持的设备
-python3 dockyard.py backup  [--device zte-f50] [--no-userdata] [--brom]
-python3 dockyard.py check   ~/DockyardBackups/zte-f50/<时间>
-python3 dockyard.py restore [备份目录] [--no-userdata] [--brom] [--dry-run]
-```
-
-`backup.command`、`restore.command` 可以双击运行，会问同样的问题。
-
 ### 连接
 
 1. 退出 Mac 版微信：它会去探测新插上的 USB 设备，可能把热点抢走。
 2. 把设备从电源上拔下来，等 10 秒。
-3. 开始备份或刷回，再用能传数据的线把设备直接插到 Mac 上（不要经过扩展坞）。
+3. 开始备份或还原，再用能传数据的线把设备直接插到 Mac 上（不要经过扩展坞）。
 
 **直连**（默认）：不拆机。`spd_dump` 在开机的一瞬间把设备切进下载模式，用的是它自己闪存里的引导程序。经常要试几次。
-**短接**（`--brom`）：只有引导程序本身也坏了才用。拆机，一边短接测试点一边插线，芯片的 BootROM 会加载
+**短接**：只有引导程序本身也坏了才用。拆机，一边短接测试点一边插线，芯片的 BootROM 会加载
 `vendor/<设备>/` 里的下载模式文件。F50 的测试点在哪，网上说法不一，别凭猜测短接。
 
 ### 备份
 
-存在 `~/DockyardBackups/<设备>/<时间>/`：`img/*.bin`、`partition.xml`、`SHA256SUMS`、`backup.json`、日志。
-有 `backup.json` 才算完整备份；没做完的会有 `INCOMPLETE.txt`，不能拿来刷回。
+存在 `<备份位置>/<设备>/<时间>/`：`img/*.bin`、`partition.xml`、`SHA256SUMS`、`backup.json`、日志。
+有 `backup.json` 才算完整备份；没做完的会有 `INCOMPLETE.txt`，不能拿来还原。
+
+- **备份位置**：默认 `~/DockyardBackups`。在“保存到 → 更改…”里可以换成别的文件夹或者移动硬盘（设置保存在
+  `~/Library/Application Support/Dockyard/config.json`）。选整块磁盘的话，备份放在它的
+  `DockyardBackups` 文件夹里。路径带空格、中文都可以。FAT32 格式的盘会被拒绝（单个文件不能超过 4 GB）；
+  Mac 默认不能写 NTFS 格式的盘。换位置以后，旧位置里的备份照样显示。
+- **还原别处的备份**：点“打开其他位置的备份…”（或者把文件夹拖进窗口），可以加一个备份，也可以加一整个装着备份的文件夹。
+  所在磁盘没插上的备份会显示成灰色。备份在只读的盘上也能还原，这时日志放在 `~/Library/Logs/Dockyard`。
 
 **备份里有这台设备的 IMEI 和校准数据：只自己留着，不要发给别人，也不要刷到别的机器上。**
 
 没有备份的：eMMC 的 `boot1` 区、RPMB（本来就读不出来）、分区之外的空闲区域。
-刷回时不写 `calinv`（校准记录）和运行时 NV：`spd_dump` 对它们是跳过或擦除，开机会自己重建。
-有人发现 F50 在下载模式下写 A 槽会把 B 槽一起改掉，所以刷回时先写 B 槽再写 A 槽，最后都读回核对；
+还原时不写 `calinv`（校准记录）和运行时 NV：`spd_dump` 对它们是跳过或擦除，开机会自己重建。
+有人发现 F50 在下载模式下写 A 槽会把 B 槽一起改掉，所以还原时先写 B 槽再写 A 槽，最后都读回核对；
 如果只有 B 槽对不上，结果里会说明。
+
+### 权限
+
+- **USB**：不用输管理员密码，也不用装驱动。`spd_dump` 用 libusb 以普通用户身份和设备通信。
+- **文件**：默认位置在你的个人文件夹里，不需要权限。备份位置放在移动硬盘上（或者“桌面”“文稿”“下载”里）时，
+  macOS 可能会弹一次框问是否允许 Dockyard 访问，点“允许”就行。以后可以在“系统设置 → 隐私与安全性 → 文件与文件夹”里改。
+  App 只是本机自签名，重新编译后 macOS 可能会再问一次。
+- **本地网络**：可选。备份时 Dockyard 会通过 adb 向设备要型号和固件版本，macOS 会先问你允不允许。不允许的话，
+  备份里只是少记这几项信息。
+- **睡眠**：不需要权限。备份、还原期间 Mac 不会自动睡眠（睡眠会断开 USB）。屏幕照常会变暗、关掉，不影响。
+  合上 MacBook 的盖子还是会睡眠，备份期间别合盖。
 
 ### 源码结构
 
 | 路径 | 内容 |
 |---|---|
-| `dockyard.py` | 备份 / 刷回 / 校验逻辑（只用 Python 3.9 标准库）；`--gui` 时用一行行 JSON 和 App 通信 |
+| `dockyard.py` | App 在后台运行的备份 / 还原 / 校验程序（只用 Python 3.9 标准库，用一行行 JSON 和 App 通信） |
 | `devices/*.json` | 每种设备一份配置 |
 | `app/*.swift` | Mac App（SwiftUI） |
 | `build-app.sh` | 从源码编译 `Dockyard.app`（`--test` 先跑测试） |
-| `install.command`、`backup.command`、`restore.command` | 命令行安装和双击脚本 |
 | `tools/make_icon.swift` | 画 App 图标 |
-| `test/` | 假的 `spd_dump`、假设备和三套测试（命令行、App 通信协议、Swift 集成） |
+| `test/` | 假的 `spd_dump`、假设备和三套测试（后台程序、App 通信协议、Swift 集成） |
 
 ### 计划
 

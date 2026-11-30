@@ -35,78 +35,6 @@ struct DeviceProfile: Identifiable, Hashable {
     static func find(_ id: String) -> DeviceProfile? { all.first { $0.id == id } }
 }
 
-// 一个备份目录：~/DockyardBackups/<设备ID>/<时间>/
-struct BackupItem: Identifiable, Hashable {
-    let device: String      // 设备 ID，如 zte-f50
-    let stamp: String       // 目录名，如 20261130-055115
-    let url: URL
-    let complete: Bool
-    let problem: String?
-    let bytes: Int64
-    let partitions: Int
-    let userdata: Bool
-    let mode: String
-    let firmware: String?
-    let seconds: Int
-
-    var id: String { device + "/" + stamp }
-    var profile: DeviceProfile? { DeviceProfile.find(device) }
-    var deviceName: String { profile?.name ?? device }
-    var deviceShort: String { profile?.shortName ?? device }
-
-    var title: String {
-        // 20261130-055115 → 2026-11-30 05:51
-        let s = Array(stamp)
-        guard s.count >= 15 else { return stamp }
-        return "\(String(s[0..<4]))-\(String(s[4..<6]))-\(String(s[6..<8])) \(String(s[9..<11])):\(String(s[11..<13]))"
-    }
-
-    static var root: URL {
-        if let p = ProcessInfo.processInfo.environment["DOCKYARD_BACKUPS"] { return URL(fileURLWithPath: p) }
-        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("DockyardBackups")
-    }
-
-    static func loadAll() -> [BackupItem] {
-        var out: [BackupItem] = []
-        for device in subdirs(root) {
-            for name in subdirs(root.appendingPathComponent(device)) {
-                let dir = root.appendingPathComponent(device).appendingPathComponent(name)
-                if let data = try? Data(contentsOf: dir.appendingPathComponent("backup.json")),
-                   let j = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
-                    let props = j["props"] as? [String: Any] ?? [:]
-                    out.append(BackupItem(device: device, stamp: name, url: dir, complete: true, problem: nil,
-                                          bytes: (j["bytes"] as? NSNumber)?.int64Value ?? 0,
-                                          partitions: j["partitions"] as? Int ?? 0,
-                                          userdata: j["userdata"] as? Bool ?? false,
-                                          mode: j["mode"] as? String ?? "direct",
-                                          firmware: props["ro.build.display.id"] as? String,
-                                          seconds: j["seconds"] as? Int ?? 0))
-                } else {
-                    let why = (try? String(contentsOf: dir.appendingPathComponent("INCOMPLETE.txt"), encoding: .utf8))?
-                        .split(separator: "\n").first.map(String.init)
-                    let size = (try? FileManager.default.contentsOfDirectory(at: dir.appendingPathComponent("img"),
-                                                                             includingPropertiesForKeys: [.fileSizeKey]))?
-                        .reduce(Int64(0)) { $0 + Int64((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) } ?? 0
-                    out.append(BackupItem(device: device, stamp: name, url: dir, complete: false, problem: why ?? "没有完成",
-                                          bytes: size, partitions: 0, userdata: false, mode: "direct",
-                                          firmware: nil, seconds: 0))
-                }
-            }
-        }
-        return out.sorted { $0.stamp > $1.stamp }
-    }
-
-    private static func subdirs(_ u: URL) -> [String] {
-        let fm = FileManager.default
-        guard let names = try? fm.contentsOfDirectory(atPath: u.path) else { return [] }
-        return names.filter { n in
-            var isDir: ObjCBool = false
-            return !n.hasPrefix(".") && fm.fileExists(atPath: u.appendingPathComponent(n).path, isDirectory: &isDir)
-                && isDir.boolValue
-        }
-    }
-}
-
 enum Job: Equatable {
     case backup(DeviceProfile, userdata: Bool, brom: Bool)
     case restore(BackupItem, userdata: Bool, brom: Bool)
@@ -129,7 +57,7 @@ enum Job: Equatable {
     var title: String {
         switch self {
         case .backup(let d, _, _): return "备份整台 \(d.shortName)"
-        case .restore(let b, _, _): return "刷回 \(b.title) 的备份"
+        case .restore(let b, _, _): return "还原 \(b.title) 的备份"
         case .check(let b): return "校验 \(b.title) 的备份"
         }
     }
@@ -205,6 +133,7 @@ final class Runner: ObservableObject {
     private var stdin: FileHandle?
     private var buffer = Data()
     private var autoConfirm = false
+    private var activity: NSObjectProtocol?   // 运行期间不让 Mac 自动睡眠、App 不被系统降速
 
     static var resources: URL { Bundle.main.resourceURL! }
     static var spdDump: URL { Bundle.main.executableURL!.deletingLastPathComponent().appendingPathComponent("spd_dump") }
@@ -229,7 +158,7 @@ final class Runner: ObservableObject {
             args += ["restore", b.url.path]
             if !ud { args.append("--no-userdata") }
             if brom { args.append("--brom") }
-            autoConfirm = true      // 已经在确认框里输入过“刷回”
+            autoConfirm = true      // 已经在确认框里输入过“还原”
         case .check(let b):
             args += ["check", b.url.path]
         }
@@ -278,6 +207,8 @@ final class Runner: ObservableObject {
             try p.run()
             process = p
             running = true
+            activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleSystemSleepDisabled],
+                                                             reason: "Dockyard 正在读写设备")
         } catch {
             outcome = Outcome(ok: false, msg: "启动失败：\(error.localizedDescription)\n需要 \(Runner.python)（Xcode 命令行工具）。",
                               summary: "", path: nil, cancelled: false, code: -1)
@@ -354,7 +285,7 @@ final class Runner: ObservableObject {
                         attempt: o["attempt"] as? Int ?? 1, detail: o["detail"] as? String ?? "",
                         part: o["part"] as? String ?? "")
             if a.id == "confirm_restore" && autoConfirm {
-                answer("刷回")
+                answer("还原")
             } else {
                 waiting = false
                 ask = a
@@ -375,6 +306,10 @@ final class Runner: ObservableObject {
         process = nil
         stdin = nil
         autoConfirm = false
+        if let a = activity {
+            ProcessInfo.processInfo.endActivity(a)
+            activity = nil
+        }
         if outcome == nil {
             outcome = Outcome(ok: code == 0, msg: code == 0 ? "完成" : "程序异常退出（\(code)），详细见日志",
                               summary: "", path: nil, cancelled: false, code: code)

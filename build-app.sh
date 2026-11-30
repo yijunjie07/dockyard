@@ -78,6 +78,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleVersion</key><string>$(date +%Y%m%d%H%M)</string>
   <key>LSMinimumSystemVersion</key><string>$MINOS</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSLocalNetworkUsageDescription</key><string>备份时通过 adb 读取设备的型号、固件版本和序列号，记在备份里（可选，不允许也能备份）。</string>
   <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
   <key>NSHumanReadableCopyright</key><string>MIT License. spd_dump: TomKing062/spreadtrum_flash (Unlicense)</string>
 </dict>

@@ -11,7 +11,8 @@ subprocess.check_call([sys.executable, "-I", S + "/test/mkdev.py", T + "/dev"], 
 with open(T + "/spd", "w") as f:
     f.write('#!/bin/sh\nexec %s -I %s/test/fake_spd_dump.py "$@"\n' % (sys.executable, S))
 os.chmod(T + "/spd", 0o755)
-ENV = dict(os.environ, DOCKYARD_SPD=T + "/spd", DOCKYARD_BACKUPS=T + "/backups", DOCKYARD_MIN_FREE_GIB="0", FAKE_DEV=T + "/dev")
+ENV = dict(os.environ, DOCKYARD_SPD=T + "/spd", DOCKYARD_BACKUPS=T + "/backups", DOCKYARD_MIN_FREE_GIB="0", FAKE_DEV=T + "/dev",
+           DOCKYARD_CONFIG=T + "/config.json", DOCKYARD_LOGS=T + "/logs")
 for k in ("FAKE_FAIL", "FAKE_PAIRED", "FAKE_BADWRITE", "FAKE_STUCK", "FAKE_UNREADABLE", "FAKE_SLOW"):
     ENV.pop(k, None)
 passed = failed = 0
@@ -83,13 +84,13 @@ print("3 校验")
 evs, rc, _ = run(["check", B], {})
 ok(rc == 0 and result(evs).get("ok") and any(e["ev"] == "progress" for e in evs), "check 有进度和 result")
 
-print("4 刷回")
+print("4 还原")
 p = os.path.join(T, "dev", "boot_a.img")
 b = bytearray(open(p, "rb").read()); b[5] ^= 0xFF; open(p, "wb").write(bytes(b))
-evs, rc, _ = run(["restore", B, "--no-userdata"], {"confirm_restore": ["刷回"], "plug": [""]})
+evs, rc, _ = run(["restore", B, "--no-userdata"], {"confirm_restore": ["还原"], "plug": [""]})
 r = result(evs)
 ok(rc == 0 and r.get("ok") and r.get("report", {}).get("written") == ["boot_a"], "只写了 boot_a")
-ok([e["id"] for e in evs if e["ev"] == "stage"][-3:] == ["identify", "write", "verify"], "刷回阶段")
+ok([e["id"] for e in evs if e["ev"] == "stage"][-3:] == ["identify", "write", "verify"], "还原阶段")
 ok(any(e["ev"] == "progress" and e.get("step") == "write" and e.get("part") == "boot_a" for e in evs), "写入进度")
 evs, rc, _ = run(["restore", B], {"confirm_restore": ["不"]})
 ok(rc == 1 and result(evs).get("ok") is False, "没确认就不刷")
@@ -97,16 +98,16 @@ ok(rc == 1 and result(evs).get("ok") is False, "没确认就不刷")
 print("5 不是同一台")
 p = os.path.join(T, "dev", "prodnv.img"); keep = open(p, "rb").read()
 open(p, "wb").write(b"\0" + keep[1:])
-evs, rc, _ = run(["restore", B, "--no-userdata"], {"confirm_restore": ["刷回"], "identity": ["no"]})
+evs, rc, _ = run(["restore", B, "--no-userdata"], {"confirm_restore": ["还原"], "identity": ["no"]})
 ok(rc == 1 and any(e["ev"] == "ask" and e["id"] == "identity" and e.get("part") == "prodnv" for e in evs), "问 identity，取消")
 open(p, "wb").write(keep)
 
 print("6 不一致（写入总坏）")
-evs, rc, _ = run(["restore", B, "--no-userdata"], {"confirm_restore": ["刷回"]}, {"FAKE_BADWRITE": "boot_a"})
+evs, rc, _ = run(["restore", B, "--no-userdata"], {"confirm_restore": ["还原"]}, {"FAKE_BADWRITE": "boot_a"})
 p = os.path.join(T, "dev", "boot_a.img"); b = bytearray(open(p, "rb").read()); b[100] ^= 1; open(p, "wb").write(bytes(b))
-evs, rc, _ = run(["restore", B, "--no-userdata"], {"confirm_restore": ["刷回"]}, {"FAKE_BADWRITE": "boot_a"})
+evs, rc, _ = run(["restore", B, "--no-userdata"], {"confirm_restore": ["还原"]}, {"FAKE_BADWRITE": "boot_a"})
 ok(rc == 2 and result(evs).get("code") == 2 and "boot_a" in result(evs).get("msg", ""), "result code=2 列出 boot_a")
-run(["restore", B, "--no-userdata"], {"confirm_restore": ["刷回"]})
+run(["restore", B, "--no-userdata"], {"confirm_restore": ["还原"]})
 
 print("7 App 取消（SIGTERM）：不留 spd_dump 子进程")
 def cancel_once(p, e, state={"done": False}):

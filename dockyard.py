@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Dockyard：随身 WiFi / 5G 热点的整机备份与刷回（展锐下载模式，Mac 有线连接）
+"""Dockyard.app 的后台程序：随身 WiFi / 5G 热点的整机备份与还原（展锐下载模式，Mac 有线连接）
 
-用法：
-  python3 dockyard.py backup  [--device ID] [--brom] [--no-userdata]
-  python3 dockyard.py restore [备份目录] [--brom] [--no-userdata] [--dry-run]
-  python3 dockyard.py check   备份目录       只在电脑上校验备份文件，不连设备
-  python3 dockyard.py devices                列出支持的设备
-  python3 dockyard.py fetch   [--device ID]  下载 BootROM 模式要用的引导文件，并核对 SHA256
+App 用 --gui 在后台运行它：标准输出每行一个 JSON 事件（say/stage/ask/progress/log/result），
+问题的回答从标准输入一行行读。不加 --gui 时输出文字，只用于开发和测试。
+
+  dockyard.py backup  [--device ID] [--brom] [--no-userdata] --gui
+  dockyard.py restore 备份目录 [--brom] [--no-userdata] [--dry-run] --gui
+  dockyard.py check   备份目录 --gui      只在电脑上校验备份文件，不连设备
+  dockyard.py devices                     列出支持的设备（编译时自检用）
+  dockyard.py fetch   [--device ID]       下载 BootROM 模式要用的引导文件并核对 SHA256（编译时用）
 
 每种设备一份配置：devices/<ID>.json（分区、连接参数、要下载的文件）。只有一种设备时可以不写 --device；
-刷回时用哪种设备从备份里的 backup.json 读。
+还原时用哪种设备从备份里的 backup.json 读。
+
+备份放在 <备份位置>/<设备ID>/<时间>/。备份位置在 App 里选，存在 ~/Library/Application Support/Dockyard/config.json
+（App 写，这里只读），默认 ~/DockyardBackups。路径里有空格、中文都可以。
 
 底层是 spd_dump（TomKing062/spreadtrum_flash）。它连上设备后进入 "FDL2 >" 交互提示符，
 本程序在同一个会话里一条条发命令：下载模式下 FDL2 只能连一次，断开就得重新拔插。
@@ -18,11 +23,8 @@
 两种连接方式：
   直连（默认）：先运行，再把设备插到 Mac。spd_dump 在开机的一瞬间把它踢进下载模式，
               用的是设备自己闪存里的引导程序。系统坏了、引导程序还在时都能用。
-  BootROM（--brom）：拆机短接测试点再插 USB，芯片直接进 BootROM，再加载 vendor/<ID>/ 里的引导文件。
-              引导程序也坏了（真·变砖）时用。
-
-加 --gui 时给 Dockyard.app 用：标准输出每行一个 JSON 事件（say/stage/ask/progress/log/result），
-问题的回答从标准输入一行行读。
+  BootROM（--brom，App 里叫“短接”）：拆机短接测试点再插 USB，芯片直接进 BootROM，
+              再加载 vendor/<ID>/ 里的引导文件。引导程序也坏了（真·变砖）时用。
 
 本文件只依赖 macOS 自带的 python3（3.9），不用第三方库。
 """
@@ -35,16 +37,22 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import xml.etree.ElementTree as ET
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SPD = os.environ.get("DOCKYARD_SPD", os.path.join(HERE, "bin", "spd_dump"))
+# App 包里：Contents/Resources/dockyard.py 和 Contents/MacOS/spd_dump
+SPD = os.environ.get("DOCKYARD_SPD") or os.path.normpath(os.path.join(HERE, "..", "MacOS", "spd_dump"))
 DEVICES = os.path.join(HERE, "devices")
 VENDOR = os.path.join(HERE, "vendor")
-# 备份放在 ~/DockyardBackups/<设备ID>/<时间>/
-BACKUP_ROOT = os.environ.get("DOCKYARD_BACKUPS", os.path.expanduser("~/DockyardBackups"))
+# 默认备份位置（测试时用环境变量 DOCKYARD_BACKUPS 换掉）
+DEFAULT_ROOT = os.environ.get("DOCKYARD_BACKUPS") or os.path.expanduser("~/DockyardBackups")
+# App 和命令行共用的设置，App 负责写，这里只读：backup_root 当前备份位置，known_roots 以前用过的位置，
+# extra_backups 在 App 里单独打开过的备份目录
+LOG_DIR = os.environ.get("DOCKYARD_LOGS") or os.path.expanduser("~/Library/Logs/Dockyard")   # 备份位置不能写时放日志
+CONFIG = os.environ.get("DOCKYARD_CONFIG") or os.path.expanduser("~/Library/Application Support/Dockyard/config.json")
 PROMPT = b"FDL2 >"
 CONFIRM = b'to confirm the "'
 DONE_MARK = "backup.json"          # 备份完整、校验通过才写这个文件
@@ -68,10 +76,10 @@ class Device:
         p = d["partitions"]
         self.first_stage = p["first_stage"]                    # 分区表之外的第一级引导（展锐是 splloader）
         self.critical = p["critical"]                          # 设备专属、找不回来的分区：备份时读两遍比对
-        self.identity = p["identity"]                          # 刷回前比对，不一样多半不是同一台
-        self.never_write = set(p.get("never_write", []))       # spd_dump 写入时跳过或只擦除：不参与刷回
+        self.identity = p["identity"]                          # 还原前比对，不一样多半不是同一台
+        self.never_write = set(p.get("never_write", []))       # spd_dump 写入时跳过或只擦除：不参与还原
         self.not_in_r_all = set(p.get("not_in_read_all", []))  # "r all" 不读的分区
-        self.restore_last = p.get("restore_last", [])          # 刷回时放到最后、按这个顺序写
+        self.restore_last = p.get("restore_last", [])          # 还原时放到最后、按这个顺序写
 
     def connect_args(self, mode):
         """spd_dump 的连接参数和工作目录；{vendor} 换成 vendor/<ID>"""
@@ -110,6 +118,21 @@ def pick_device(want=None):
 
 
 DEV = None   # 这次操作的设备（Device）
+
+
+def load_config():
+    try:
+        with open(CONFIG, encoding="utf-8") as f:
+            c = json.load(f)
+        return c if isinstance(c, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def backup_root():
+    """备份位置：App 里选的，没选过就是默认位置"""
+    r = load_config().get("backup_root")
+    return r if isinstance(r, str) and r else DEFAULT_ROOT
 
 
 # ---------------------------------------------------------------- 输出：终端用文字，App 用 JSON 事件
@@ -174,9 +197,15 @@ def ask(msg, aid="", **extra):
 _sessions = set()
 
 
+_aliases = []    # spd_alias 建的临时目录
+
+
 def _cleanup():
     for s in list(_sessions):
         s.kill()
+    for d in _aliases:
+        shutil.rmtree(d, ignore_errors=True)
+    del _aliases[:]
 
 
 def _on_signal(signum, frame):
@@ -226,10 +255,60 @@ def human(n):
         n /= 1024.0
 
 
-def no_space(path):
-    """spd_dump 的命令按空格分词，路径里有空格会被截断"""
-    if re.search(r"\s", path):
-        die("路径里不能有空格（spd_dump 按空格分词）：%s" % path)
+def spd_alias(real):
+    """给 spd_dump 用的路径。它的命令按空格分词、每个参数最长 383 字节，移动硬盘的路径常常带空格，
+    中文一个字又占 3 字节，所以在临时目录里建一个没有空格的短符号链接，指向真正的目录"""
+    base = tempfile.mkdtemp(prefix="dy")
+    if re.search(r"\s", base) or len(base) > 200:
+        shutil.rmtree(base, ignore_errors=True)
+        base = tempfile.mkdtemp(prefix="dy", dir="/tmp")
+    _aliases.append(base)
+    link = os.path.join(base, "d")
+    os.symlink(os.path.abspath(real), link)
+    return link
+
+
+def volume_of(path):
+    """path 所在磁盘的 (挂载点, 格式)，格式如 apfs / hfs / exfat / msdos（FAT32）/ ntfs / smbfs"""
+    try:
+        lines = subprocess.run(["/bin/df", "-P", path], capture_output=True, text=True).stdout.splitlines()
+        mnt = lines[1].split(None, 5)[5]
+        for line in subprocess.run(["/sbin/mount"], capture_output=True, text=True).stdout.splitlines():
+            m = re.match(r"^.+? on (.+) \(([^,)]+)", line)
+            if m and m.group(1) == mnt:
+                return mnt, m.group(2)
+        return mnt, ""
+    except (OSError, IndexError):
+        return "", ""
+
+
+def check_target(path):
+    """备份前检查目标位置：磁盘接着没有、格式放不放得下大文件、能不能写。通过后目录已经建好"""
+    parts = os.path.abspath(path).split(os.sep)
+    # /Volumes/<盘名> 没挂载时，往里写会写进系统盘的 /Volumes 目录，绝对不能建
+    if len(parts) > 2 and parts[1] == "Volumes" and not os.path.ismount(os.path.join("/Volumes", parts[2])):
+        die("备份位置所在的磁盘没有连接：/Volumes/%s。插上磁盘，或者换个位置。" % parts[2])
+    probe = path
+    while not os.path.exists(probe):
+        probe = os.path.dirname(probe)
+    mnt, fs = volume_of(probe)
+    if fs == "msdos":
+        die("%s 是 FAT32 格式，单个文件不能超过 4 GB，放不下分区备份。换个位置，或者把这块磁盘抹成 exFAT / APFS。" % mnt)
+    try:
+        os.makedirs(path, exist_ok=True)
+    except OSError as e:
+        die("备份位置不能写入：%s（%s）%s" % (path, e.strerror, "。Mac 默认不能写 NTFS 格式的磁盘" if fs == "ntfs" else ""))
+    if not os.access(path, os.W_OK):
+        die("备份位置不能写入：%s%s" % (path, "。Mac 默认不能写 NTFS 格式的磁盘" if fs == "ntfs" else ""))
+
+
+def keep_awake():
+    """备份、还原一次要半小时：期间不让 Mac 自动睡眠（合上盖子除外），本进程退出时自动解除"""
+    try:
+        subprocess.Popen(["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
 
 
 def parse_xml(path):
@@ -250,7 +329,7 @@ def wechat_running():
 
 
 def device_info():
-    """设备还连着 WiFi、能用 adb 时，顺手记下型号、版本、序列号，刷回时用来提醒是不是同一台"""
+    """设备还连着 WiFi、能用 adb 时，顺手记下型号、版本、序列号，还原时用来提醒是不是同一台"""
     # 从 App 启动时 PATH 里没有 Homebrew，常见位置都找一下
     adb = shutil.which("adb") or next((p for p in ("/opt/homebrew/bin/adb", "/usr/local/bin/adb")
                                        if os.access(p, os.X_OK)), None)
@@ -417,11 +496,11 @@ class Session:
 
 def precheck(mode):
     if not os.access(SPD, os.X_OK):
-        die("找不到 spd_dump：%s（先运行 install.command）" % SPD)
+        die("找不到 spd_dump：%s（App 不完整，用 build-app.sh 重新编译）" % SPD)
     DEV.connect_args(mode)      # 设备不支持这种连接方式时直接报错
     for f in DEV.files(mode):
         if not os.path.exists(os.path.join(DEV.vendor, f["name"])):
-            die("%s模式缺少 vendor/%s/%s（先运行 python3 dockyard.py fetch）" % (MODE_NAME[mode], DEV.id, f["name"]))
+            die("%s模式缺少 vendor/%s/%s（App 不完整，用 build-app.sh 重新编译）" % (MODE_NAME[mode], DEV.id, f["name"]))
 
 
 def connect(mode, log_path):
@@ -463,7 +542,7 @@ def connect(mode, log_path):
             else:
                 say("\n" + str(e))
                 if hint:
-                    say(hint + "（命令行加 --brom）")
+                    say(hint)
                 a = ask("重试吗？[回车=重试 / q=退出] ")
             if a.strip().lower() == "q":
                 die("没有连上 %s，已放弃" % DEV.short)
@@ -473,8 +552,8 @@ def connect(mode, log_path):
 def backup(mode, want_userdata):
     precheck(mode)
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    root = os.path.join(BACKUP_ROOT, DEV.id)
-    no_space(root)
+    root = os.path.join(backup_root(), DEV.id)
+    check_target(root)
     out = os.path.join(root, stamp)
     k = 1
     while os.path.exists(out):
@@ -508,14 +587,15 @@ def _backup(out, img, chk, stamp, mode, want_userdata):
     say("备份会存到：%s" % out)
     say("期间 %s 不能上网%s。" % (DEV.short, "，带 userdata 大约要半小时以上" if want_userdata else ""))
 
+    a = spd_alias(out)       # 给 spd_dump 的路径：没有空格、足够短
     s = connect(mode, os.path.join(out, "spd_dump.log"))
     t0 = time.time()
     watcher = None
     try:
         # 设了 path 之后 spd_dump 的输出文件都只取文件名、放进 path 目录
-        s.cmd("path " + out)
+        s.cmd("path " + a)
         ptable = ptable_sizes(s.cmd("partition_list partition.xml", timeout=120))
-        s.cmd("path " + img)
+        s.cmd("path " + os.path.join(a, "img"))
         watcher = DirProgress([img, chk], backup_total(ptable, want_userdata)) if GUI else None
         stage("read", "读取全部分区（不含 userdata/cache/blackbox）")
         s.cmd("r all", soft=True)   # 个别分区读不了也读完别的；缺什么下面按文件核对时列出来
@@ -523,13 +603,13 @@ def _backup(out, img, chk, stamp, mode, want_userdata):
             stage("userdata", "读取 userdata（20 GiB，比较久）")
             s.cmd("r userdata", confirm=True, timeout=6 * 3600)
         stage("recheck", "关键分区再读一遍，和第一遍比对")
-        s.cmd("path " + chk)
+        s.cmd("path " + os.path.join(a, ".check"))
         for p in DEV.critical:
             s.cmd("r " + p)
     except SpdError as e:
         s.kill()
         open(os.path.join(out, INCOMPLETE), "w").write(str(e))
-        die("备份中断：%s\n这次的文件不完整，不能拿来刷回。重新运行再备份一次。" % e)
+        die("备份中断：%s\n这次的文件不完整，不能拿来还原。重新运行再备份一次。" % e)
     finally:
         if watcher:
             watcher.stop()
@@ -611,7 +691,7 @@ def verify_new_backup(out, info, want_userdata):
         real = os.path.getsize(f)
         want = None if mib is None else int(mib * 1048576)
         # 名字带 nv1 的（nr_fixnv1_*、nr_runtimenv1）spd_dump 实际读的是 nv2 从第 512 字节起的内容，
-        # 少 512 字节；刷回时它也按这个格式写 NV，所以原样保存
+        # 少 512 字节；还原时它也按这个格式写 NV，所以原样保存
         if want is not None and "nv1" in n:
             want -= 512
         if want is not None and real != want:
@@ -637,7 +717,7 @@ def verify_new_backup(out, info, want_userdata):
     info.update({"partitions": len(sums), "bytes": total, "problems": problems})
     if problems:
         open(os.path.join(out, INCOMPLETE), "w").write("\n".join(problems))
-        die("备份有问题，不能用来刷回：\n  " + "\n  ".join(problems))
+        die("备份有问题，不能用来还原：\n  " + "\n  ".join(problems))
     with open(os.path.join(out, DONE_MARK), "w") as fo:
         json.dump(info, fo, ensure_ascii=False, indent=2)
     msg = "备份完成：%d 个分区，共 %s，用时 %d 分钟" % (len(sums), human(total), info["seconds"] // 60)
@@ -678,31 +758,7 @@ def check(out, final=False):
     return dict(l.split("  ", 1)[::-1] for l in lines)
 
 
-# ---------------------------------------------------------------- 刷回
-def pick_backup():
-    """命令行刷回没给目录时：列出所有设备的完整备份，让人选"""
-    ok = []
-    if os.path.isdir(BACKUP_ROOT):
-        for dev_id in sorted(os.listdir(BACKUP_ROOT)):
-            d = os.path.join(BACKUP_ROOT, dev_id)
-            if os.path.isdir(d):
-                ok += [os.path.join(d, x) for x in os.listdir(d) if os.path.exists(os.path.join(d, x, DONE_MARK))]
-    if not ok:
-        die("%s 里还没有完整的备份" % BACKUP_ROOT)
-    ok.sort(key=os.path.basename, reverse=True)
-    say("可用的备份（新的在前）：")
-    for i, d in enumerate(ok, 1):
-        info = json.load(open(os.path.join(d, DONE_MARK)))
-        props = info.get("props", {})
-        say("  %d. %s  %s  %s  %s%s" % (i, os.path.basename(d), info.get("device_name", ""),
-                                       human(info.get("bytes", 0)), props.get("ro.build.display.id", ""),
-                                       "  含userdata" if info.get("userdata") else ""))
-    a = ask("选哪个？[回车=1] ").strip() or "1"
-    if not a.isdigit() or not 1 <= int(a) <= len(ok):
-        die("没有这个编号")
-    return ok[int(a) - 1]
-
-
+# ---------------------------------------------------------------- 还原
 def restore_order(names):
     """写入顺序：设备数据 → B 槽 → A 槽 → 设备配置的 restore_last（F50：super、metadata、userdata、splloader、misc）。
     有的机器下载模式写 X_a 会顺带改 X_b（F50 有人实测到），所以 A 放在 B 后面，最后整体读回核对。"""
@@ -716,7 +772,6 @@ def restore_order(names):
 
 def restore(out, mode, want_userdata, dry_run, want_dev=None):
     global DEV
-    no_space(out)
     sums = check(out)
     info = json.load(open(os.path.join(out, DONE_MARK)))
     if not isinstance(info.get("device"), str):
@@ -741,17 +796,24 @@ def restore(out, mode, want_userdata, dry_run, want_dev=None):
         if GUI:
             emit("result", ok=True, msg="演练：会核对 %d 个分区" % len(order), order=order)
         return
-    if ask("\n确认刷回请输入 刷回 两个字：", "confirm_restore").strip() != "刷回":
+    if ask("\n确认还原请输入 还原 两个字：", "confirm_restore").strip() != "还原":
         die("已取消")
 
-    tmp = os.path.join(out, ".restore-tmp")
+    # 备份在不能写的磁盘上（比如 Mac 默认只读的 NTFS）也能还原：临时文件和日志放到别处
+    if os.access(out, os.W_OK):
+        tmp, logdir = os.path.join(out, ".restore-tmp"), out
+    else:
+        tmp, logdir = tempfile.mkdtemp(prefix="dyrestore"), LOG_DIR
+        os.makedirs(logdir, exist_ok=True)
+        say("备份所在的位置不能写入，日志放在 %s" % logdir)
     shutil.rmtree(tmp, ignore_errors=True)
     os.makedirs(tmp)
-    s = connect(mode, os.path.join(out, "restore-%s.log" % time.strftime("%Y%m%d-%H%M%S")))
+    at, ai = spd_alias(tmp), spd_alias(img)     # 给 spd_dump 的路径：没有空格、足够短
+    s = connect(mode, os.path.join(logdir, "restore-%s.log" % time.strftime("%Y%m%d-%H%M%S")))
     report = {"same": [], "written": [], "mismatch": []}
     try:
         stage("identify", "核对分区表，确认是同一台 " + DEV.short)
-        s.cmd("path " + tmp)
+        s.cmd("path " + at)
         cur_xml = os.path.join(tmp, "partition.xml")
         s.cmd("partition_list partition.xml", timeout=120)
         if parse_xml(cur_xml) != parse_xml(os.path.join(out, "partition.xml")):
@@ -786,7 +848,7 @@ def restore(out, mode, want_userdata, dry_run, want_dev=None):
                     say("  和备份一样，跳过")
                 continue
             progress(i=i, n=len(order), part=n, step="write")
-            s.cmd("w %s %s" % (n, os.path.join(img, n + ".bin")), timeout=6 * 3600)
+            s.cmd("w %s %s" % (n, os.path.join(ai, n + ".bin")), timeout=6 * 3600)
             report["written"].append(n)
             say("%s 已写入" % n)
 
@@ -798,7 +860,7 @@ def restore(out, mode, want_userdata, dry_run, want_dev=None):
             progress(i=i, n=len(order), part=n, step="verify")
             if n != "userdata" and not same(n):
                 say("%s 不一致，重写一次" % n)
-                s.cmd("w %s %s" % (n, os.path.join(img, n + ".bin")), timeout=3600)
+                s.cmd("w %s %s" % (n, os.path.join(ai, n + ".bin")), timeout=3600)
                 rewrote = True
         if rewrote:
             stage("verify2", "重写过，再整体核对一遍")
@@ -820,13 +882,13 @@ def restore(out, mode, want_userdata, dry_run, want_dev=None):
     except SpdError as e:
         s.kill()
         shutil.rmtree(tmp, ignore_errors=True)
-        json.dump(report, open(os.path.join(out, "restore-report.json"), "w"), ensure_ascii=False, indent=2)
+        json.dump(report, open(os.path.join(logdir, "restore-report.json"), "w"), ensure_ascii=False, indent=2)
         if report["written"]:
-            die("刷回中断：%s\n%s 可能停在半刷状态。不要慌：重新刷回，已经一样的分区会自动跳过。" % (e, DEV.short))
-        die("刷回中断：%s" % e)
+            die("还原中断：%s\n%s 可能停在半刷状态。不要慌：重新还原，已经一样的分区会自动跳过。" % (e, DEV.short))
+        die("还原中断：%s" % e)
     s.reset()
     shutil.rmtree(tmp, ignore_errors=True)
-    json.dump(report, open(os.path.join(out, "restore-report.json"), "w"), ensure_ascii=False, indent=2)
+    json.dump(report, open(os.path.join(logdir, "restore-report.json"), "w"), ensure_ascii=False, indent=2)
     summary = "一样跳过 %d 个，写入 %d 个：%s" % (len(report["same"]), len(report["written"]),
                                           " ".join(report["written"]) or "无")
     if report["mismatch"]:
@@ -835,7 +897,7 @@ def restore(out, mode, want_userdata, dry_run, want_dev=None):
             hint = ("都是 B 槽：这台机器的下载模式写一个槽会顺带改另一个槽，B 槽成了 A 槽的副本。"
                     "平时从 A 槽启动，不受影响。")
         else:
-            hint = "再刷回一次（和备份一样的分区会自动跳过）；还不行就别再试，把备份目录里的 restore-*.log 留着排查。"
+            hint = "再还原一次（和备份一样的分区会自动跳过）；还不行就别再试，把备份目录里的 restore-*.log 留着排查。"
         if GUI:
             emit("result", ok=False, msg=msg + "\n" + hint, summary=summary, report=report, code=2)
         else:
@@ -844,10 +906,10 @@ def restore(out, mode, want_userdata, dry_run, want_dev=None):
             say("  " + hint)
         sys.exit(2)
     if GUI:
-        emit("result", ok=True, msg="刷回完成，全部和备份一致。%s 正在重启。" % DEV.short, summary=summary, report=report)
+        emit("result", ok=True, msg="还原完成，全部和备份一致。%s 正在重启。" % DEV.short, summary=summary, report=report)
     else:
         say("\n本次：" + summary)
-        say("✓ 刷回完成，全部和备份一致。%s 正在重启。" % DEV.short)
+        say("✓ 还原完成，全部和备份一致。%s 正在重启。" % DEV.short)
 
 
 # ---------------------------------------------------------------- 设备列表、下载引导文件
@@ -891,11 +953,16 @@ def main(argv):
         say(__doc__)
         sys.exit(1)
     args = argv[2:]
-    want_dev = None
-    if "--device" in args:
-        i = args.index("--device")
-        want_dev = args[i + 1] if i + 1 < len(args) else ""
+
+    def take(name):
+        """取出 "--名字 值"：没写返回 None，写了但没给值返回空字符串"""
+        if name not in args:
+            return None
+        i = args.index(name)
+        v = args[i + 1] if i + 1 < len(args) else ""
         del args[i:i + 2]
+        return v
+    want_dev = take("--device")
     flags = [a for a in args if a.startswith("--")]
     pos = [a for a in args if not a.startswith("--")]
     GUI = "--gui" in flags
@@ -917,11 +984,14 @@ def main(argv):
         check(pos[0], final=True)
     elif cmd == "backup":
         DEV = pick_device(want_dev)
+        keep_awake()
         backup(mode, want_userdata)
     else:
-        if not pos and GUI:
+        if not pos:
             die("要指定备份目录")
-        restore(pos[0] if pos else pick_backup(), mode, want_userdata, "--dry-run" in flags, want_dev)
+        if "--dry-run" not in flags:
+            keep_awake()
+        restore(pos[0], mode, want_userdata, "--dry-run" in flags, want_dev)
 
 
 if __name__ == "__main__":

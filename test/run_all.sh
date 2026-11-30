@@ -1,5 +1,5 @@
 #!/bin/bash
-# 在假设备（照 F50 的分区造的）上把 dockyard.py 的备份/刷回全部场景跑一遍。不碰真设备，也不碰本目录里的 vendor/、备份。
+# 在假设备（照 F50 的分区造的）上把 dockyard.py 的备份/还原全部场景跑一遍。不碰真设备，也不碰本目录里的 vendor/、备份。
 # 用法：bash test/run_all.sh
 S=$(cd "$(dirname "$0")/.." && pwd)
 T=$(mktemp -d "${TMPDIR:-/tmp}/dockyardtest.XXXXXX")
@@ -9,6 +9,7 @@ TOOL=$T/tool/dockyard.py
 python3 -I $S/test/mkdev.py $T/dev >/dev/null
 printf '#!/bin/sh\nexec python3 -I %s/test/fake_spd_dump.py "$@"\n' "$S" > $T/spd; chmod +x $T/spd
 export DOCKYARD_SPD=$T/spd DOCKYARD_BACKUPS=$T/backups DOCKYARD_MIN_FREE_GIB=0 FAKE_DEV=$T/dev
+export DOCKYARD_CONFIG=$T/config.json DOCKYARD_LOGS=$T/logs   # 不碰真实的设置和日志目录
 unset FAKE_FAIL FAKE_PAIRED FAKE_BADWRITE FAKE_STUCK FAKE_UNREADABLE
 TO=""; command -v timeout >/dev/null && TO="timeout 120"; command -v gtimeout >/dev/null && TO="gtimeout 120"
 pass=0; fail=0
@@ -39,27 +40,27 @@ ok "$(devdiff)" "" "备份和设备逐字节一致"
 ok "$(grep -c '次尝试' $T/last.out)" 2 "重试了两次"
 echo "2 check 子命令"; rc=$(run '' check "$B"); ok $rc 0 "备份文件校验"
 echo "3 备份文件坏了要被发现"; cp $B/img/boot_a.bin $T/k; printf 'x' | dd of=$B/img/boot_a.bin bs=1 seek=5 conv=notrunc 2>/dev/null
-rc=$(run '刷回\n\n' restore "$B"); ok $rc 1 "拒绝用坏备份"; cp $T/k $B/img/boot_a.bin
-echo "4 没变化"; rc=$(run '刷回\n\n' restore "$B" --no-userdata); ok $rc 0 "刷回"; ok "$(grep -o '写入 0 个' $T/last.out)" "写入 0 个" "什么都不写"
+rc=$(run '还原\n\n' restore "$B"); ok $rc 1 "拒绝用坏备份"; cp $T/k $B/img/boot_a.bin
+echo "4 没变化"; rc=$(run '还原\n\n' restore "$B" --no-userdata); ok $rc 0 "还原"; ok "$(grep -o '写入 0 个' $T/last.out)" "写入 0 个" "什么都不写"
 echo "5 修复"; corrupt boot_a misc splloader super uboot_b userdata nr_fixnv2_a
-rc=$(run '刷回\n\n' restore "$B"); ok $rc 0 "刷回"; ok "$(devdiff)" "" "设备恢复到备份"
-echo "6 单向成对写入"; corrupt boot_a boot_b; rc=$(FAKE_PAIRED=1 run '刷回\n\n' restore "$B" --no-userdata); ok $rc 0 "刷回"; ok "$(devdiff)" "" "A、B 都对"
-echo "7 双向成对写入（备份里 A≠B）"; corrupt boot_a; rc=$(FAKE_PAIRED=2 run '刷回\n\n' restore "$B" --no-userdata); ok $rc 2 "报告不一致"
+rc=$(run '还原\n\n' restore "$B"); ok $rc 0 "还原"; ok "$(devdiff)" "" "设备恢复到备份"
+echo "6 单向成对写入"; corrupt boot_a boot_b; rc=$(FAKE_PAIRED=1 run '还原\n\n' restore "$B" --no-userdata); ok $rc 0 "还原"; ok "$(devdiff)" "" "A、B 都对"
+echo "7 双向成对写入（备份里 A≠B）"; corrupt boot_a; rc=$(FAKE_PAIRED=2 run '还原\n\n' restore "$B" --no-userdata); ok $rc 2 "报告不一致"
 ok "$(devdiff)" "boot_b" "只有 B 槽不同，A 槽正确"; ok "$(grep -c '都是 B 槽' $T/last.out)" 1 "提示是 B 槽"
-rc=$(run '刷回\n\n' restore "$B" --no-userdata); ok "$(devdiff)" "" "不成对时再刷一次全好"
+rc=$(run '还原\n\n' restore "$B" --no-userdata); ok "$(devdiff)" "" "不成对时再刷一次全好"
 echo "8 不是同一台"; cp $T/dev/prodnv.img $T/p; corrupt prodnv boot_a
-rc=$(run '刷回\n\nno\n' restore "$B" --no-userdata); ok $rc 1 "取消"; ok "$(devdiff)" "boot_a prodnv" "什么都没写"
-rc=$(run '刷回\n\n继续\n' restore "$B" --no-userdata); ok $rc 0 "确认后继续"; ok "$(devdiff)" "" "写回"
+rc=$(run '还原\n\nno\n' restore "$B" --no-userdata); ok $rc 1 "取消"; ok "$(devdiff)" "boot_a prodnv" "什么都没写"
+rc=$(run '还原\n\n继续\n' restore "$B" --no-userdata); ok $rc 0 "确认后继续"; ok "$(devdiff)" "" "写回"
 echo "9 分区表不同"; cp $T/dev/layout.json $T/l; python3 -c 'import json,sys;l=json.load(open(sys.argv[1]));l[3][1]=2;json.dump(l,open(sys.argv[1],"w"))' $T/dev/layout.json
-corrupt boot_a; rc=$(run '刷回\n\n' restore "$B" --no-userdata); ok $rc 1 "停止"; ok "$(devdiff)" "boot_a" "什么都没写"; cp $T/l $T/dev/layout.json
-echo "10 写入总失败"; rc=$(FAKE_BADWRITE=boot_a run '刷回\n\n' restore "$B" --no-userdata); ok $rc 2 "报告失败"
-rc=$(run '刷回\n\n' restore "$B" --no-userdata); ok $rc 0 "正常后再刷成功"
-echo "11 没输入 刷回 两字"; corrupt boot_a; rc=$(run '好\n' restore "$B"); ok $rc 1 "取消"; ok "$(devdiff)" "boot_a" "没写"
+corrupt boot_a; rc=$(run '还原\n\n' restore "$B" --no-userdata); ok $rc 1 "停止"; ok "$(devdiff)" "boot_a" "什么都没写"; cp $T/l $T/dev/layout.json
+echo "10 写入总失败"; rc=$(FAKE_BADWRITE=boot_a run '还原\n\n' restore "$B" --no-userdata); ok $rc 2 "报告失败"
+rc=$(run '还原\n\n' restore "$B" --no-userdata); ok $rc 0 "正常后再刷成功"
+echo "11 没输入 还原 两字"; corrupt boot_a; rc=$(run '好\n' restore "$B"); ok $rc 1 "取消"; ok "$(devdiff)" "boot_a" "没写"
 echo "12 短接模式缺文件 / 有文件"; rc=$(run '\n' backup --brom --no-userdata); ok $rc 1 "缺 vendor 文件时拒绝"
 mkdir -p $T/tool/vendor/zte-f50; for f in fdl1-dl.bin fdl2-dl.bin custom_exec_no_verify_65012f48.bin; do echo x > $T/tool/vendor/zte-f50/$f; done
 rc=$(run '\n' backup --brom --no-userdata); ok $rc 0 "短接模式备份"; rm -rf $T/tool/vendor
 echo "13 连不上时按 q 退出，不留空目录"; n0=$(ls $T/backups/zte-f50 | wc -l | n); rc=$(FAKE_FAIL=99 run '\nq\n' backup --no-userdata); rm -f $T/dev/.fails; ok $rc 1 "退出"; ok "$(ls $T/backups/zte-f50 | wc -l | n)" "$n0" "没有多出目录"
-echo "14 选备份菜单"; rc=$(run '1\n刷回\n\n' restore --no-userdata); ok $rc 0 "从菜单选第 1 个（最新）"
+echo "14 没给备份目录"; rc=$(run '' restore --no-userdata); ok $rc 1 "要指定备份目录"
 echo "15 卡在 FDL1"; t0=$(date +%s); rc=$(FAKE_STUCK=1 run '\nq\n' backup --no-userdata); ok $rc 1 "退出"; ok $(( $(date +%s) - t0 < 20 )) 1 "很快判定失败，不白等"
 echo "16 有分区读不了"; rc=$(FAKE_UNREADABLE=isedata run '\n' backup --no-userdata); ok $rc 1 "标为未完成"
 D=$(ls -dt $T/backups/zte-f50/*/ | head -1); ok "$(grep -c isedata $D/INCOMPLETE.txt)" 1 "列出缺的 isedata"; ok "$(ls $D/img | wc -l | n)" 72 "其他分区都留着"; ok "$(ls $D | grep -c backup.json)" 0 "不算完整备份"
@@ -67,8 +68,7 @@ echo "17 设备配置"
 python3 $TOOL devices > $T/last.out 2>&1; ok "$(grep -c '^zte-f50 ' $T/last.out)" 1 "devices 列出 zte-f50"
 ok "$(python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1]))["device"])' $B/backup.json)" zte-f50 "backup.json 记下是哪种设备"
 rc=$(run '\n' backup --device nope --no-userdata); ok $rc 1 "不认识的设备"
-rc=$(run '刷回\n\n' restore "$B" --device other --no-userdata); ok $rc 1 "备份和 --device 对不上时拒绝"
-rc=$(DOCKYARD_BACKUPS="$T/a b" run '\n' backup --no-userdata); ok $rc 1 "备份路径有空格时拒绝"
+rc=$(run '还原\n\n' restore "$B" --device other --no-userdata); ok $rc 1 "备份和 --device 对不上时拒绝"
 echo "18 多种设备"
 prof() { python3 -I - "$T" "$1" <<'PY2'
 import hashlib, json, os, sys
@@ -98,5 +98,39 @@ ok "$(cat $T/tool/vendor/test-dev/a.bin)" hello "文件到位"
 rc=$(run '' fetch --device test-dev); ok "$(grep -c '已有' $T/last.out)" 1 "已经有的跳过"
 prof bad; rc=$(run '' fetch --device test-dev); ok $rc 1 "校验值不对时报错"
 ok "$(ls $T/tool/vendor/test-dev | grep -c tmp)" 0 "不留下载到一半的文件"
+echo "20 备份位置"
+rm -f $T/tool/devices/test-dev.json   # 18、19 加的第二种设备，这里不要
+printf '{"backup_root": "%s"}' "$T/有 空格/备份" > $T/config.json
+rc=$(run '\n' backup --no-userdata); ok $rc 0 "按 App 里选的位置备份（路径带空格、中文）"
+S2=$(ls -d "$T/有 空格/备份/zte-f50/"*/ | head -1); S2=${S2%/}
+ok "$(ls "$S2" | grep -c backup.json)" 1 "备份放进了设置里的位置"
+corrupt boot_a; rc=$(run '还原\n\n' restore "$S2" --no-userdata); ok $rc 0 "从带空格的路径还原"
+ok "$(grep -o '写入 1 个：boot_a' $T/last.out)" "写入 1 个：boot_a" "只写回改坏的 boot_a"
+printf '{"backup_root": "/Volumes/DockyardNoSuchDisk/x"}' > $T/config.json
+rc=$(run '\n' backup --no-userdata); ok $rc 1 "磁盘没连接时拒绝"
+ok "$(grep -c '磁盘没有连接' $T/last.out)" 1 "提示磁盘没连接"
+ok "$([ -e /Volumes/DockyardNoSuchDisk ] && echo 建了 || echo 没建)" 没建 "没往系统盘的 /Volumes 里写"
+rm -f $T/config.json
+fsck() { python3 - "$T" "$1" <<'PY2'
+import sys
+sys.path.insert(0, sys.argv[1] + "/tool")
+import dockyard as d
+d.volume_of = lambda p: ("/Volumes/USB", sys.argv[2])
+try:
+    d.check_target(sys.argv[1] + "/fs-test/x")
+    print("ok")
+except SystemExit:
+    print("refused")
+PY2
+}
+ok "$(fsck msdos | tail -1)" refused "FAT32 拒绝"
+ok "$(fsck exfat | tail -1)" ok "exFAT 可以"
+ok "$(python3 -c 'import sys;sys.path.insert(0,sys.argv[1]+"/tool");import dockyard as d;print(d.volume_of(sys.argv[1])[1])' "$T")" apfs "认出本机磁盘是 APFS"
+echo "21 备份在不能写的位置也能还原"
+mkdir -p $T/ro && cp -R "$S2" $T/ro/20990101-000000 && chmod -R a-w $T/ro
+corrupt boot_a; rc=$(run '还原\n\n' restore $T/ro/20990101-000000 --no-userdata); ok $rc 0 "还原成功"
+ok "$(ls $T/logs | grep -c '^restore-.*\.log$')" 1 "日志写到了别处"
+ok "$(ls $T/logs | grep -c '^restore-report.json$')" 1 "还原报告也在那里"
+chmod -R u+w $T/ro
 echo "通过 $pass 个，失败 $fail 个"
 [ $fail = 0 ]

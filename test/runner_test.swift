@@ -61,14 +61,14 @@ struct RunnerTest {
         (o, _, _) = run(r, .check(item))
         ok(o?.ok == true && o?.msg.contains("完好") == true, "校验通过")
 
-        print("3 刷回（boot_a 被改坏）")
+        print("3 还原（boot_a 被改坏）")
         let f = dev + "/boot_a.img"
         var d = try! Data(contentsOf: URL(fileURLWithPath: f)); d[7] ^= 0xFF
         try! d.write(to: URL(fileURLWithPath: f))
         (o, stages, asks) = run(r, .restore(item, userdata: false, brom: false))
         ok(o?.ok == true && o?.summary.contains("boot_a") == true, "只写回 boot_a：\(o?.summary ?? "")")
-        ok(!asks.contains("confirm_restore"), "确认框已输入过“刷回”，不再问")
-        ok(stages.contains("identify") && stages.contains("write") && stages.contains("verify"), "刷回阶段：\(stages)")
+        ok(!asks.contains("confirm_restore"), "确认框已输入过“还原”，不再问")
+        ok(stages.contains("identify") && stages.contains("write") && stages.contains("verify"), "还原阶段：\(stages)")
 
         print("4 连不上一次后重试")
         setenv("FAKE_FAIL", "1", 1)
@@ -97,11 +97,50 @@ struct RunnerTest {
         ok(left.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, "没有残留 spd_dump 进程")
 
         print("7 备份列表")
-        let all = BackupItem.loadAll()   // DOCKYARD_BACKUPS 指向测试目录
+        let all = Library().items   // DOCKYARD_BACKUPS、DOCKYARD_CONFIG 都指向测试目录
         ok(all.contains { $0.complete && $0.device == "zte-f50" && $0.stamp == item.stamp }, "找到这次的备份（共 \(all.count) 项）")
         ok(all.contains { !$0.complete }, "取消的那次标为不完整")
         ok(all.first?.deviceShort == "F50", "备份显示设备名")
 
+        print("8 换备份位置、打开别处的备份")
+        let fm = FileManager.default
+        let tmp = URL(fileURLWithPath: env["DOCKYARD_CONFIG"]!).deletingLastPathComponent().standardizedFileURL   // 去掉 TMPDIR 带来的 //
+        let lib = Library()
+        let spaced = tmp.appendingPathComponent("新 位置")
+        try? fm.createDirectory(at: spaced, withIntermediateDirectories: true)
+        let got = try? lib.setCurrent(spaced)
+        ok(got?.path == spaced.path && lib.current.path == spaced.path, "换到带空格的位置")
+        ok(fm.fileExists(atPath: env["DOCKYARD_CONFIG"]!), "写进了和命令行共用的设置文件")
+        (o, _, _) = run(r, .backup(f50, userdata: false, brom: false))
+        ok(o?.ok == true && (o?.path ?? "").hasPrefix(spaced.path + "/zte-f50/"), "dockyard.py 按设置备份到新位置")
+        lib.reload()
+        ok(lib.items.contains { $0.url.path.hasPrefix(spaced.path) } && lib.items.contains { $0.stamp == item.stamp },
+           "新旧两个位置的备份都在列表里")
+        let elsewhere = tmp.appendingPathComponent("别处 的备份")
+        let copy = elsewhere.appendingPathComponent("20990101-000000")
+        try? fm.createDirectory(at: elsewhere, withIntermediateDirectories: true)
+        try? fm.copyItem(at: URL(fileURLWithPath: o?.path ?? ""), to: copy)
+        var res = lib.open([copy])
+        ok(res.added == 1 && lib.items.first?.stamp == "20990101-000000" && lib.items.first?.extra == true,
+           "打开别处的单个备份，排在最前")
+        let empty = tmp.appendingPathComponent("空文件夹")
+        try? fm.createDirectory(at: empty, withIntermediateDirectories: true)
+        res = lib.open([empty])
+        ok(res.added == 0 && res.problems.count == 1, "不是备份的文件夹会提示：\(res.problems.first ?? "")")
+        print("9 还原别处的备份（路径带空格）")
+        let boot = URL(fileURLWithPath: dev + "/boot_a.img")
+        var bd = try! Data(contentsOf: boot); bd[9] ^= 0xFF; try! bd.write(to: boot)
+        let target = lib.items.first!
+        (o, _, _) = run(r, .restore(target, userdata: false, brom: false))
+        ok(o?.ok == true && o?.summary.contains("boot_a") == true, "还原成功，写回 boot_a：\(o?.summary ?? "")")
+        print("10 磁盘没连接、从列表中移除")
+        try? fm.removeItem(at: copy)
+        lib.reload()
+        ok(lib.items.last?.missing == true && lib.items.last?.stamp == "20990101-000000", "不见了的备份标成磁盘没连接，排在最后")
+        lib.remove(lib.items.last!)
+        ok(!lib.items.contains { $0.missing } && !Library.readConfig().extraBackups.contains(copy.path), "从列表中移除")
+        ok(Library.isOffline(URL(fileURLWithPath: "/Volumes/DockyardNoSuchDisk/x")) && !Library.isOffline(spaced),
+           "认出没连接的磁盘")
         print("通过 \(passed) 个，失败 \(failed) 个")
         exit(failed == 0 ? 0 : 1)
     }
