@@ -127,6 +127,34 @@ struct Progress: Equatable {
     }
 }
 
+// 直接调用后台程序（dockyard.py）的小命令
+enum Engine {
+    /// DOCKYARD_TOOL 只给测试用：指向源码里的 dockyard.py
+    static var tool: String {
+        ProcessInfo.processInfo.environment["DOCKYARD_TOOL"] ?? Runner.resources.appendingPathComponent("dockyard.py").path
+    }
+
+    /// 看一眼别的工具做的 zip 备份（只读目录，几十毫秒）：认设备、数分区。读不出返回 nil
+    static func inspect(_ path: String) -> [String: Any]? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: Runner.python)
+        p.arguments = [tool, "inspect", path]
+        var env = ProcessInfo.processInfo.environment
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        p.environment = env
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return nil }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        guard let line = String(decoding: data, as: UTF8.self).split(separator: "\n").last,
+              let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else { return nil }
+        return obj
+    }
+}
+
 // 跑 dockyard.py --gui，把它的 JSON 事件变成界面状态
 final class Runner: ObservableObject {
     @Published var job: Job?
@@ -160,8 +188,7 @@ final class Runner: ObservableObject {
     func start(_ job: Job) {
         guard !running else { return }
         // DOCKYARD_TOOL / DOCKYARD_SPD 环境变量只给测试用：指向源码里的 dockyard.py 和假的 spd_dump
-        let env0 = ProcessInfo.processInfo.environment
-        var args = [env0["DOCKYARD_TOOL"] ?? Runner.resources.appendingPathComponent("dockyard.py").path]
+        var args = [Engine.tool]
         switch job {
         case .backup(let d, let ud, let brom):
             args += ["backup", "--device", d.id]

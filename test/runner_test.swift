@@ -178,6 +178,22 @@ struct RunnerTest {
         (o, _, asks) = run(r, .restore(item, userdata: false, brom: false), answers: ["older_system": ["继续"]])
         ok(o?.ok == true, "输入“继续”后还原成功：\(o?.msg ?? "")")
 
+        print("13 打开别的工具做的 zip 备份")
+        let zipURL = URL(fileURLWithPath: env["FAKE_ZIP"]!)
+        res = lib.open([zipURL])
+        let z = lib.items.first { $0.kind == "zip" }
+        ok(res.added == 1 && z?.complete == true && z?.device == "zte-f50" && z?.partitions == 73,
+           "认出是 F50 的 zip 备份，73 个分区：\(z?.problem ?? "")")
+        (o, _, _) = run(r, .check(z!))
+        ok(o?.ok == true, "校验 zip：\(o?.msg ?? "")")
+        flip("boot_a")
+        (o, _, _) = run(r, .restore(z!, userdata: false, brom: false))
+        ok(o?.ok == true && o?.summary.contains("boot_a") == true, "从 zip 还原：\(o?.summary ?? "")")
+        let junkZip = tmp.appendingPathComponent("不是备份.zip")
+        try? Data("not a zip".utf8).write(to: junkZip)
+        res = lib.open([junkZip])
+        ok(res.added == 0 && res.problems.count == 1, "不是备份的 zip 会提示：\(res.problems.first ?? "")")
+
         print("通过 \(passed) 个，失败 \(failed) 个")
         exit(failed == 0 ? 0 : 1)
     }

@@ -47,6 +47,7 @@ struct BackupItem: Identifiable, Hashable {
     let seconds: Int
     var extra = false       // 单独打开的（不在备份位置里），可以从列表里移除
     var missing = false     // 记得有这个备份，但它所在的磁盘没连接
+    var kind = "dockyard"   // dockyard：自己的备份文件夹；zip：别的工具（比如 UFI-TOOLS）做的 zip
 
     var id: String { url.standardizedFileURL.path }
     var profile: DeviceProfile? { DeviceProfile.find(device) }
@@ -58,6 +59,23 @@ struct BackupItem: Identifiable, Hashable {
         let s = Array(stamp)
         guard s.count >= 15 else { return stamp }
         return "\(String(s[0..<4]))-\(String(s[4..<6]))-\(String(s[6..<8])) \(String(s[9..<11])):\(String(s[11..<13]))"
+    }
+
+    private static var zipCache: [String: (Date, BackupItem)] = [:]
+
+    /// 别的工具做的 zip：交给后台程序认设备、数分区（按修改时间缓存）
+    static func loadZip(_ url: URL) -> BackupItem {
+        let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+        if let c = zipCache[url.path], c.0 == mtime { return c.1 }
+        let j = Engine.inspect(url.path)
+        let problem = j == nil ? "读不出这个 zip" : j?["problem"] as? String
+        let item = BackupItem(device: j?["device"] as? String ?? "unknown",
+                              stamp: j?["created"] as? String ?? url.deletingPathExtension().lastPathComponent,
+                              url: url, complete: problem == nil, problem: problem,
+                              bytes: (j?["bytes"] as? NSNumber)?.int64Value ?? 0, partitions: j?["partitions"] as? Int ?? 0,
+                              userdata: false, mode: "direct", firmware: nil, seconds: 0, kind: "zip")
+        zipCache[url.path] = (mtime, item)
+        return item
     }
 
     /// 读一个备份目录；不像备份的目录返回 nil
@@ -193,13 +211,16 @@ final class Library: ObservableObject {
         for p in config.extraBackups {
             let dir = URL(fileURLWithPath: p)
             guard seen.insert(Library.key(dir)).inserted else { continue }
-            if var it = BackupItem.load(dir) {
+            let isZip = dir.pathExtension.lowercased() == "zip"
+            if !FileManager.default.fileExists(atPath: p) {
+                out.append(BackupItem(device: isZip ? "unknown" : dir.deletingLastPathComponent().lastPathComponent,
+                                      stamp: isZip ? dir.lastPathComponent : dir.lastPathComponent,
+                                      url: dir, complete: false, problem: "所在磁盘没有连接", bytes: 0, partitions: 0,
+                                      userdata: false, mode: "direct", firmware: nil, seconds: 0, extra: true, missing: true,
+                                      kind: isZip ? "zip" : "dockyard"))
+            } else if var it = isZip ? BackupItem.loadZip(dir) : BackupItem.load(dir) {
                 it.extra = true
                 out.append(it)
-            } else if !FileManager.default.fileExists(atPath: p) {
-                out.append(BackupItem(device: dir.deletingLastPathComponent().lastPathComponent, stamp: dir.lastPathComponent,
-                                      url: dir, complete: false, problem: "所在磁盘没有连接", bytes: 0, partitions: 0,
-                                      userdata: false, mode: "direct", firmware: nil, seconds: 0, extra: true, missing: true))
             }
         }
         // 能用的在前、新的在前；磁盘没连接的放最后
@@ -241,7 +262,15 @@ final class Library: ObservableObject {
         }
         for u in urls {
             let url = u.standardizedFileURL
-            if fm.fileExists(atPath: url.appendingPathComponent("backup.json").path) {
+            if url.pathExtension.lowercased() == "zip" {
+                let it = BackupItem.loadZip(url)
+                if let p = it.problem {
+                    problems.append("\(url.lastPathComponent)：\(p)。")
+                } else {
+                    if !config.extraBackups.contains(url.path) { config.extraBackups.append(url.path) }
+                    added += 1
+                }
+            } else if fm.fileExists(atPath: url.appendingPathComponent("backup.json").path) {
                 if !config.extraBackups.contains(url.path) { config.extraBackups.append(url.path) }
                 added += 1
             } else if fm.fileExists(atPath: url.appendingPathComponent("INCOMPLETE.txt").path) {

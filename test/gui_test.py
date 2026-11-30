@@ -173,6 +173,15 @@ evs, rc, junk = run(["backup", "--no-userdata"], {"plug": [""]}, {"FAKE_NEW": "1
 ok(rc == 0 and result(evs).get("ok"), "备份成功：%s" % result(evs).get("msg", ""))
 ok(not junk, "标准输出照样全是 JSON，标准错误为空")
 
+print("12 别的工具做的 zip 备份")
+subprocess.check_call([sys.executable, "-I", S + "/test/mkzip.py", T + "/dev", T + "/ufi.zip"], stdout=subprocess.DEVNULL)
+evs, rc, junk = run(["check", T + "/ufi.zip"], {})
+ok(rc == 0 and result(evs).get("ok") and any(e["ev"] == "progress" for e in evs), "校验 zip：有进度、有结果")
+flip("boot_a")
+evs, rc, junk = run(["restore", T + "/ufi.zip", "--no-userdata"], {"confirm_restore": ["还原"], "plug": [""]})
+ok(rc == 0 and result(evs).get("report", {}).get("written") == ["boot_a"], "从 zip 还原，只写了 boot_a：%s" % result(evs).get("summary"))
+ok(not junk, "标准输出照样全是 JSON")
+
 shutil.rmtree(T, ignore_errors=True)
 print("通过 %d 个，失败 %d 个" % (passed, failed))
 sys.exit(1 if failed else 0)

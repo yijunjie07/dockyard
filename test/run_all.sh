@@ -36,6 +36,7 @@ run() { local input=$1; shift; printf "$input" | $TO python3 $TOOL "$@" > $T/las
 echo "1 备份（前两次连不上）"
 rc=$(FAKE_FAIL=2 run '\n\n\n\n\n\n' backup); ok $rc 0 "备份成功"
 B=$(ls -d $T/backups/zte-f50/*/ | head -1); B=${B%/}
+ok "$([ -s $B/spd_dump.log ] && echo 有 || echo 没有)" 有 "成功的备份：连接日志在备份目录里"
 ok "$(devdiff)" "" "备份和设备逐字节一致"
 ok "$(grep -c '次尝试' $T/last.out)" 2 "重试了两次"
 echo "2 check 子命令"; rc=$(run '' check "$B"); ok $rc 0 "备份文件校验"
@@ -60,6 +61,8 @@ echo "12 短接模式缺文件 / 有文件"; rc=$(run '\n' backup --brom --no-us
 mkdir -p $T/tool/vendor/zte-f50; for f in fdl1-dl.bin fdl2-dl.bin custom_exec_no_verify_65012f48.bin; do echo x > $T/tool/vendor/zte-f50/$f; done
 rc=$(run '\n' backup --brom --no-userdata); ok $rc 0 "短接模式备份"; rm -rf $T/tool/vendor
 echo "13 连不上时按 q 退出，不留空目录"; n0=$(ls $T/backups/zte-f50 | wc -l | n); rc=$(FAKE_FAIL=99 run '\nq\n' backup --no-userdata); rm -f $T/dev/.fails; ok $rc 1 "退出"; ok "$(ls $T/backups/zte-f50 | wc -l | n)" "$n0" "没有多出目录"
+L=$(grep -o '连接日志：.*' $T/last.out | head -1 | sed 's/^连接日志：//')
+ok "$([ -n "$L" ] && [ -s "$L" ] && echo 留着 || echo 没了)" 留着 "连不上时连接日志留下来了，提示里写了位置"
 echo "14 没给备份目录"; rc=$(run '' restore --no-userdata); ok $rc 1 "要指定备份目录"
 echo "15 卡在 FDL1"; t0=$(date +%s); rc=$(FAKE_STUCK=1 run '\nq\n' backup --no-userdata); ok $rc 1 "退出"; ok $(( $(date +%s) - t0 < 20 )) 1 "很快判定失败，不白等"
 echo "16 有分区读不了"; rc=$(FAKE_UNREADABLE=isedata run '\n' backup --no-userdata); ok $rc 1 "标为未完成"
@@ -213,5 +216,31 @@ rc=$(run '\n' backup --device other-dev --no-userdata); ok $rc 1 "缺分区就�
 ok "$(grep -c '配置对不上' $T/last.out)" 1 "提示可能选错了设备"
 ok "$(ls $T/backups/other-dev 2>/dev/null | wc -l | n)" 0 "没留下备份"
 rm -f $T/tool/devices/other-dev.json
+echo "30 别的工具做的 zip 备份（格式照 UFI-TOOLS）"
+python3 -I $S/test/mkzip.py $T/dev $T/ufi.zip >/dev/null
+ok "$(python3 $TOOL inspect $T/ufi.zip | python3 -I -c 'import json,sys; d=json.load(sys.stdin); print(d["device"], d["partitions"], d["has_userdata"], d["problem"])')" "zte-f50 73 False None" "认出是 F50 的备份，73 个分区"
+rc=$(run '' check $T/ufi.zip); ok $rc 0 "校验 zip"; ok "$(grep -c '备份文件完好：73 个' $T/last.out)" 1 "73 个都完好"
+rc=$(run '还原\n\n' restore $T/ufi.zip); ok $rc 0 "从 zip 还原"
+ok "$(grep -o '写入 0 个' $T/last.out)" "写入 0 个" "设备和 zip 一样（签名镜像、NV 都比对正确），什么都没写"
+ok "$(grep -c 'metadata 也不还原' $T/last.out)" 1 "zip 没有 userdata，metadata 也不写"
+corrupt boot_a uboot_a nr_fixnv2_a
+rc=$(run '还原\n\n' restore $T/ufi.zip); ok $rc 0 "改坏 3 个分区后从 zip 还原"
+line=$(grep '本次：' $T/last.out)
+ok "$(echo "$line" | grep -c 'uboot_a') $(echo "$line" | grep -c -E ' boot_a( |$)')" "1 1" "写回了 uboot_a 和 boot_a"
+rc=$(run '还原\n\n' restore $T/ufi.zip); ok "$(grep -o '写入 0 个' $T/last.out)" "写入 0 个" "再还原一次：全部一样"
+echo "31 zip 坏了、缺关键分区、和设备对不上"
+cp $T/ufi.zip $T/bad.zip
+python3 -I -c 'import sys; p=sys.argv[1]; b=bytearray(open(p,"rb").read()); i=len(b)//2; b[i]^=0xFF; b[i+1]^=0xFF; open(p,"wb").write(bytes(b))' $T/bad.zip
+rc=$(run '' check $T/bad.zip); ok $rc 1 "zip 里的文件坏了能查出来"
+python3 -I $S/test/mkzip.py $T/dev $T/noprod.zip --drop prodnv >/dev/null
+ok "$(python3 $TOOL inspect $T/noprod.zip | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["device"])')" None "缺关键分区：认不出设备"
+rc=$(run '还原\n\n' restore $T/noprod.zip); ok $rc 1 "缺关键分区的 zip 不能还原"
+python3 -I $S/test/mkzip.py $T/dev $T/extra.zip --extra no_such_part >/dev/null
+corrupt boot_a
+rc=$(run '还原\n\n' restore $T/extra.zip); ok $rc 1 "多出设备上没有的分区：停止"
+ok "$(grep -c '设备上没有这个分区' $T/last.out)" 1 "说明哪个分区对不上"
+rc=$(run '还原\n\n' restore $T/ufi.zip); ok "$(grep -o '写入 1 个：boot_a' $T/last.out)" "写入 1 个：boot_a" "刚才确实什么都没写（boot_a 还是坏的，现在写回）"
+python3 -I $S/test/mkzip.py $T/dev $T/ud.zip --with-userdata >/dev/null
+rc=$(run '还原\n\n' restore $T/ud.zip); ok "$(grep -c 'userdata 暂不支持' $T/last.out)" 1 "zip 里的 userdata 跳过"
 echo "通过 $pass 个，失败 $fail 个"
 [ $fail = 0 ]

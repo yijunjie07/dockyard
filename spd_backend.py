@@ -326,3 +326,7 @@ class SpdBackend:
                 self.proc.wait(timeout=5)
             except Exception:
                 pass
+        try:
+            self.log.flush()
+        except Exception:
+            pass

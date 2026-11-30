@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 
 func bytes(_ n: Int64) -> String {
     let f = ByteCountFormatter()
@@ -187,10 +188,11 @@ struct ContentView: View {
     func openOther() {
         let p = NSOpenPanel()
         p.canChooseDirectories = true
-        p.canChooseFiles = false
+        p.canChooseFiles = true
+        p.allowedContentTypes = [.zip, .folder]
         p.allowsMultipleSelection = true
         p.prompt = "打开"
-        p.message = "选一个备份文件夹，或者装着备份的文件夹（比如移动硬盘上的 DockyardBackups）。"
+        p.message = "选一个备份文件夹、装着备份的文件夹（比如移动硬盘上的 DockyardBackups），或者别的工具做的备份 zip（比如 UFI-TOOLS 的）。"
         guard p.runModal() == .OK else { return }
         add(p.urls)
     }
@@ -225,7 +227,7 @@ struct ContentView: View {
                     VStack(spacing: 8) {
                         Image(systemName: "tray").font(.system(size: 34)).foregroundStyle(.tertiary)
                         Text("还没有备份").foregroundStyle(.secondary)
-                        Text("先做一次完整备份，出问题时才能还原。\n备份在别的地方？点“打开其他位置的备份…”，或者把文件夹拖到这里。")
+                        Text("先做一次完整备份，出问题时才能还原。\n备份在别的地方（也支持 UFI-TOOLS 的 zip）？点“打开其他位置的备份…”，或者拖到这里。")
                             .font(.caption).foregroundStyle(.tertiary).multilineTextAlignment(.center)
                     }
                     .frame(maxWidth: .infinity, minHeight: 220)
@@ -291,17 +293,19 @@ struct BackupRow: View {
                     Text(backup.title).font(.body.weight(.medium))
                     if backup.userdata { Tag("含 userdata") }
                     if backup.mode == "brom" { Tag("短接") }
+                    if backup.kind == "zip" { Tag("zip 备份") }
                 }
                 if backup.missing {
                     Text("所在磁盘没有连接：\(prettyPath(backup.url.path))")
                         .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                 } else if backup.complete {
                     Text([backup.deviceName, bytes(backup.bytes), "\(backup.partitions) 个分区", backup.firmware ?? "",
+                          backup.kind == "zip" ? backup.url.lastPathComponent : "",
                           backup.seconds > 0 ? "用时 " + duration(backup.seconds) : ""]
                             .filter { !$0.isEmpty }.joined(separator: " · "))
                         .font(.caption).foregroundStyle(.secondary)
                 } else {
-                    Text("不完整，不能用来还原：\(backup.problem ?? "")")
+                    Text(backup.kind == "zip" ? "不能用来还原：\(backup.problem ?? "")" : "不完整，不能用来还原：\(backup.problem ?? "")")
                         .font(.caption).foregroundStyle(.orange).lineLimit(1)
                 }
                 if let l = location, !backup.missing {
@@ -400,6 +404,9 @@ struct RestoreSheet: View {
                 Text("先核对分区表和 IMEI 所在分区，不是同一台 \(backup.deviceShort) 会停下来问你。")
                 Text("校准记录（calinv）和运行时 NV（runtimenv）不写，开机会自己重建。")
                 Text("写之前还会检查：设备上有没有没完成的系统更新、备份的系统是不是比现在的旧。")
+                if backup.kind == "zip" {
+                    Text("这是别的工具做的 zip 备份：没有分区表文件，还原前逐个分区核对；只解压要写的分区。")
+                }
                 if let note = backup.profile?.statusNote {
                     Text("\(backup.deviceName)：\(note)").foregroundStyle(.orange)
                 }
