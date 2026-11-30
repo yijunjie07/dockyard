@@ -8,11 +8,13 @@ App 用 --gui 在后台运行它：标准输出每行一个 JSON 事件（say/st
   dockyard.py backup  [--device ID] [--brom] [--no-userdata] --gui
   dockyard.py restore 备份目录 [--brom] [--no-userdata] [--dry-run] --gui
   dockyard.py check   备份目录 --gui      只在电脑上校验备份文件，不连设备
+  dockyard.py inspect 备份.zip            看一眼别的工具做的 zip 备份：认设备、数分区（给 App 用，输出一行 JSON）
   dockyard.py devices                     列出支持的设备（编译时自检用）
   dockyard.py fetch   [--device ID]       下载 BootROM 模式要用的引导文件并核对 SHA256（编译时用）
 
 每种设备一份配置：devices/<ID>.json（分区、连接参数、要下载的文件）。只有一种设备时可以不写 --device；
-还原时用哪种设备从备份里的 backup.json 读。
+还原时用哪种设备从备份里的 backup.json 读。“备份目录”也可以是别的工具（比如 UFI-TOOLS）做的 zip：
+里面是一个个 分区名.bin；设备按里面的关键分区认，还原前逐个分区核对，不整体解压。
 
 备份放在 <备份位置>/<设备ID>/<时间>/。备份位置在 App 里选，存在 ~/Library/Application Support/Dockyard/config.json
 （App 写，这里只读），默认 ~/DockyardBackups。路径里有空格、中文都可以。
@@ -42,6 +44,8 @@ import tempfile
 import threading
 import time
 import xml.etree.ElementTree as ET
+import zipfile
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -372,6 +376,11 @@ def system_info(img):
             "pending_update": update_pending(misc), "recovery_command": misc.get("command", "")}
 
 
+def tilde(path):
+    home = os.path.expanduser("~")
+    return "~" + path[len(home):] if path == home or path.startswith(home + "/") else path
+
+
 def parse_xml(path):
     """spd_dump 的 partition_list：<Partition id="名字" size="MiB"/>，最后一个分区 size 是 0xffffffff（占满剩余）"""
     out = []
@@ -506,7 +515,7 @@ def connect(mode, log_path):
                     say(hint)
                 a = ask("重试吗？[回车=重试 / q=退出] ")
             if a.strip().lower() == "q":
-                die("没有连上 %s，已放弃" % DEV.short)
+                die("没有连上 %s，已放弃。\n连接日志：%s" % (DEV.short, tilde(log_path)))
 
 
 # ---------------------------------------------------------------- 备份
@@ -548,7 +557,10 @@ def _backup(out, img, chk, stamp, mode, want_userdata):
     say("备份会存到：%s" % out)
     say("期间 %s 不能上网%s。" % (DEV.short, "，带 userdata 大约要半小时以上" if want_userdata else ""))
 
-    s = connect(mode, os.path.join(out, "spd_dump.log"))
+    # 日志先放 ~/Library/Logs/Dockyard：连不上、一个分区都没读到时备份目录会被删掉，日志要留着排查
+    os.makedirs(LOG_DIR, exist_ok=True)
+    log = os.path.join(LOG_DIR, "backup-%s.log" % stamp)
+    s = connect(mode, log)
     t0 = time.time()
     watcher = None
     try:
@@ -565,12 +577,13 @@ def _backup(out, img, chk, stamp, mode, want_userdata):
             s.read(p, chk)
     except SpdError as e:
         s.kill()
-        open(os.path.join(out, INCOMPLETE), "w").write(str(e))
-        die("备份中断：%s\n这次的文件不完整，不能拿来还原。重新运行再备份一次。" % e)
+        open(os.path.join(out, INCOMPLETE), "w").write("%s\n连接日志：%s\n" % (e, log))
+        die("备份中断：%s\n这次的文件不完整，不能拿来还原。重新运行再备份一次。\n连接日志：%s" % (e, tilde(log)))
     finally:
         if watcher:
             watcher.stop()
     s.reset()
+    shutil.move(log, os.path.join(out, "spd_dump.log"))      # 成功了：日志跟着备份走
     info["seconds"] = int(time.time() - t0)
     say("✓ 读取完成，%s 正在重启。下面在电脑上校验文件（不用再连着设备）……" % DEV.short)
     verify_new_backup(out, info, want_userdata)
@@ -731,7 +744,242 @@ def restore_order(names):
     return data + b + a + [n for n in late if n in names]
 
 
-def precheck_restore(s, tmp, img, restore_data):
+# ---------------------------------------------------------------- 备份来源
+def guess_devices(names):
+    """认设备：哪些设备配置要求的关键分区，这些文件里全都有"""
+    names = set(names)
+    return [d for d in load_devices().values() if (set(d.critical) | set(d.identity)) <= names]
+
+
+class DirSource:
+    """Dockyard 自己的备份文件夹：img/*.bin + SHA256SUMS + partition.xml + backup.json"""
+    kind = "dockyard"
+
+    def __init__(self, path):
+        self.path, self.img = path, os.path.join(path, "img")
+        self.sums, self.info = {}, {}
+
+    def verify(self, final=False):
+        self.sums = {rel[4:-4]: h for rel, h in check(self.path, final).items()}
+        self.info = json.load(open(os.path.join(self.path, DONE_MARK)))
+        return self
+
+    def device_id(self, want=None):
+        d = self.info.get("device")
+        if not isinstance(d, str):
+            die("备份里没有记录是哪种设备：%s" % self.path)
+        if want and want != d:
+            die("这个备份是 %s 的，不是 %s" % (d, want))
+        return d
+
+    def names(self):
+        return list(self.sums)
+
+    def has(self, n):
+        return n in self.sums
+
+    def has_userdata(self):
+        return bool(self.info.get("userdata")) and "userdata" in self.sums
+
+    def describe(self):
+        props = self.info.get("props", {})
+        return "%s，%s" % (props.get("ro.build.display.id", "版本未知"), props.get("ro.serialno", "序列号未知"))
+
+    def partition_xml(self):
+        return os.path.join(self.path, "partition.xml")
+
+    def size(self, n):
+        return os.path.getsize(os.path.join(self.img, n + ".bin"))
+
+    def matches(self, n, cur):
+        return same_content(cur, os.path.join(self.img, n + ".bin"), self.sums[n])
+
+    def file(self, n, tmp):
+        """写入或解析要用的本地文件"""
+        return os.path.join(self.img, n + ".bin")
+
+    def release(self, path):
+        pass
+
+    def workdir(self):
+        """还原时放临时文件和日志的地方；不能写就返回 None"""
+        return self.path if os.access(self.path, os.W_OK) else None
+
+
+class ZipSource:
+    """别的工具做的备份 zip（比如 UFI-TOOLS）：里面是一个个 分区名.bin，没有分区表文件和校验值清单。
+    校验用 zip 自带的 CRC，顺便算好 SHA256；比对时边读边算，只把要写的分区解压到临时文件夹"""
+    kind = "zip"
+
+    def __init__(self, path):
+        self.path = path
+        self.members, self.hashes, self._prefix = {}, {}, {}
+        self.problem = None
+        try:
+            self.z = zipfile.ZipFile(path)
+        except (OSError, zipfile.BadZipFile) as e:
+            self.z, self.problem = None, "打不开这个 zip（%s）" % e
+            return
+        dup = set()
+        for zi in self.z.infolist():
+            if zi.is_dir():
+                continue
+            stem, ext = os.path.splitext(zi.filename.rsplit("/", 1)[-1])
+            if ext.lower() not in (".bin", ".img") or not stem:
+                continue
+            if stem in self.members:
+                dup.add(stem)
+            self.members[stem] = zi
+        if dup:
+            self.problem = "zip 里有重名的分区文件：%s" % "、".join(sorted(dup))
+        elif not self.members:
+            self.problem = "zip 里没有找到分区镜像（分区名.bin）"
+
+    def _read(self, n, limit=None):
+        h, left = hashlib.sha256(), limit
+        with self.z.open(self.members[n]) as f:
+            while left is None or left > 0:
+                b = f.read(8 << 20 if left is None else min(8 << 20, left))
+                if not b:
+                    break
+                h.update(b)
+                if left is not None:
+                    left -= len(b)
+        return h.hexdigest()
+
+    def verify(self, final=False):
+        if self.problem:
+            die("%s：%s" % (self.path, self.problem))
+        stage("check", "校验备份文件（zip 自带的校验值）")
+        names, bad = sorted(self.members), []
+        for i, n in enumerate(names, 1):
+            if GUI:
+                progress(i=i, n=len(names), part=n)
+            else:
+                sys.stdout.write("\r校验 %d/%d %-30s" % (i, len(names), n))
+                sys.stdout.flush()
+            try:
+                self.hashes[n] = self._read(n)        # 读到结尾时 zipfile 会核对 CRC
+            except (zipfile.BadZipFile, zlib.error, EOFError, OSError) as e:
+                bad.append("%s（%s）" % (n, e))
+        if not GUI:
+            say("")
+        if bad:
+            die("zip 里这些文件坏了：" + "、".join(bad))
+        msg = "备份文件完好：%d 个（zip）" % len(names)
+        if final and GUI:
+            emit("result", ok=True, msg=msg, path=self.path)
+        else:
+            say("✓ " + msg)
+        return self
+
+    def device_id(self, want=None):
+        hits = guess_devices(self.members)
+        if want:
+            if want not in [d.id for d in hits]:
+                die("这个 zip 不像是 %s 的备份（缺它要求的关键分区）" % want)
+            return want
+        if len(hits) == 1:
+            return hits[0].id
+        if not hits:
+            die("认不出这是哪种设备的备份：zip 里的分区和已知设备的配置都对不上。")
+        die("这个 zip 可能是这几种设备之一：%s。用 --device 指定。" % "、".join(d.id for d in hits))
+
+    def names(self):
+        return list(self.members)
+
+    def has(self, n):
+        return n in self.members
+
+    def has_userdata(self):
+        return False                 # zip 里的 userdata 暂不支持还原（太大，要整个解压）
+
+    def describe(self):
+        return "别的工具做的 zip 备份 %s，没有分区表文件，还原前逐个分区核对" % os.path.basename(self.path)
+
+    def partition_xml(self):
+        return None
+
+    def size(self, n):
+        return self.members[n].file_size
+
+    def _signed(self, n):
+        with self.z.open(self.members[n]) as f:
+            return f.read(4) == spd_backend.SIGNED
+
+    def matches(self, n, cur):
+        a, b = os.path.getsize(cur), self.size(n)
+        if a == b:
+            if n not in self.hashes:
+                self.hashes[n] = self._read(n)
+            return sha256(cur) == self.hashes[n]
+        k = min(a, b)
+        if not (spd_backend.is_signed_image(cur) if a < b else self._signed(n)):
+            return False
+        if (n, k) not in self._prefix:
+            self._prefix[(n, k)] = self._read(n, k)
+        return sha256(cur, k) == self._prefix[(n, k)]
+
+    def file(self, n, tmp):
+        d = os.path.join(tmp, "from-zip")
+        os.makedirs(d, exist_ok=True)
+        path = os.path.join(d, n + ".bin")
+        with self.z.open(self.members[n]) as fi, open(path, "wb") as fo:
+            shutil.copyfileobj(fi, fo, 8 << 20)
+        return path
+
+    def release(self, path):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+    def workdir(self):
+        return None
+
+
+def open_source(path):
+    return ZipSource(path) if path.lower().endswith(".zip") and os.path.isfile(path) else DirSource(path)
+
+
+def inspect_backup(path):
+    """给 App 用：看一眼一个 zip 备份（只读目录，不校验内容），输出一行 JSON"""
+    src = ZipSource(path)
+    out = {"kind": "zip", "path": path, "partitions": len(src.members),
+           "bytes": sum(zi.file_size for zi in src.members.values()),
+           "has_userdata": "userdata" in src.members, "device": None, "device_name": None,
+           "created": time.strftime("%Y%m%d-%H%M%S", time.localtime(os.path.getmtime(path))) if os.path.exists(path) else None,
+           "problem": src.problem}
+    if not src.problem:
+        hits = guess_devices(src.members)
+        if len(hits) == 1:
+            out["device"], out["device_name"] = hits[0].id, hits[0].name
+        elif not hits:
+            out["problem"] = "认不出是哪种设备的备份：和已知设备的配置都对不上"
+        else:
+            out["problem"] = "可能是这几种设备之一：%s" % "、".join(d.id for d in hits)
+    sys.stdout.write(json.dumps(out, ensure_ascii=False) + "\n")
+
+
+def check_layout(src, cur_xml):
+    """备份和设备的分区对得上吗。Dockyard 的备份：分区表完全一样；zip：每个分区设备上都有、文件不比分区大"""
+    if src.partition_xml():
+        if parse_xml(cur_xml) != parse_xml(src.partition_xml()):
+            raise SpdError("这台设备的分区表和备份里的不一样，停止（不是同一型号/布局？）。什么都没写。")
+        return
+    dev, bad = dict(parse_xml(cur_xml)), []
+    for n in sorted(src.names()):
+        if n == DEV.first_stage["name"]:
+            continue
+        if n not in dev:
+            bad.append("%s：设备上没有这个分区" % n)
+        elif dev[n] and src.size(n) > (dev[n] << 20) - (512 if "nv1" in n else 0):
+            bad.append("%s：文件比分区大" % n)
+    if bad:
+        raise SpdError("这个备份和这台设备的分区对不上，停止，什么都没写：\n  " + "\n  ".join(bad[:12]))
+
+
+def precheck_restore(s, tmp, src, restore_data):
     """认完机器、写任何东西之前的检查：设备上有没有没完成的系统更新、备份的 misc 有没有待执行的
     recovery 命令、备份的系统是不是比设备现在的旧。用户不输入“继续”就停，什么都不写"""
     def read_dev(n):
@@ -745,7 +993,11 @@ def precheck_restore(s, tmp, img, restore_data):
                "建议先让它正常开机、等更新完成后再还原。仍要继续请输入 继续：" % (DEV.short, VAB_STATUS.get(cur["merge_status"])),
                "pending_update").strip() != "继续":
             raise SpdError("已取消，什么都没写。")
-    bak = read_misc(os.path.join(img, DEV.misc + ".bin"))
+    bak = {}
+    if src.has(DEV.misc):
+        f = src.file(DEV.misc, tmp)
+        bak = read_misc(f)
+        src.release(f)
     if bak.get("command"):
         if ask("备份里的 misc 带着一条待执行的命令（%s %s）：还原后开机会执行它，可能会清空数据。\n"
                "确定继续请输入 继续：" % (bak["command"], bak.get("recovery", "").replace("\n", " ")),
@@ -755,7 +1007,11 @@ def precheck_restore(s, tmp, img, restore_data):
     f = read_dev(DEV.boot + slot)
     dv = boot_version(f)
     os.remove(f)
-    bv = boot_version(os.path.join(img, DEV.boot + bak.get("slot", "_a") + ".bin"))
+    bv, n = None, DEV.boot + bak.get("slot", "_a")
+    if src.has(n):
+        f = src.file(n, tmp)
+        bv = boot_version(f)
+        src.release(f)
     if older(bv, dv):
         if restore_data:
             why = ("备份的系统（安全补丁 %s）比 %s 现在的（%s）旧。\n系统能还原回去；但如果这期间升级过，"
@@ -770,26 +1026,20 @@ def precheck_restore(s, tmp, img, restore_data):
 
 def restore(out, mode, want_userdata, dry_run, want_dev=None):
     global DEV
-    sums = check(out)
-    info = json.load(open(os.path.join(out, DONE_MARK)))
-    if not isinstance(info.get("device"), str):
-        die("备份里没有记录是哪种设备：%s" % out)
-    if want_dev and want_dev != info["device"]:
-        die("这个备份是 %s 的，不是 %s" % (info["device"], want_dev))
-    DEV = pick_device(info["device"])
-    img = os.path.join(out, "img")
-    names = [rel[4:-4] for rel in sums]
+    src = open_source(out).verify()
+    DEV = pick_device(src.device_id(want_dev))
+    names = src.names()
+    if src.kind == "zip" and "userdata" in names:
+        say("zip 里的 userdata 暂不支持还原，会跳过。")
     # 数据组（userdata + metadata）要么一起还原，要么都不动：解开 userdata 的钥匙、系统更新和 checkpoint 的状态
     # 都在 metadata 里，只还原其中一个，数据可能解不开
-    restore_data = want_userdata and bool(info.get("userdata"))
+    restore_data = want_userdata and src.has_userdata()
     held = [] if restore_data else [n for n in names if n in DEV.data_group]
     names = [n for n in names if n not in held]
     skipped = [n for n in names if n in DEV.never_write]
     names = [n for n in names if n not in DEV.never_write]
     order = restore_order(names)
-    props = info.get("props", {})
-    say("\n备份：%s（%s，%s，%s）" % (out, DEV.name, props.get("ro.build.display.id", "版本未知"),
-                                    props.get("ro.serialno", "序列号未知")))
+    say("\n备份：%s（%s，%s）" % (out, DEV.name, src.describe()))
     say("会核对并按需写回 %d 个分区%s。" % (len(order), "（含 userdata）" if "userdata" in order else ""))
     say("不会写：%s（刷机工具对它们是跳过/擦除，开机会自己重建）" % "、".join(skipped))
     others = [n for n in held if n != "userdata"]
@@ -805,12 +1055,13 @@ def restore(out, mode, want_userdata, dry_run, want_dev=None):
         die("已取消")
 
     # 备份在不能写的磁盘上（比如 Mac 默认只读的 NTFS）也能还原：临时文件和日志放到别处
-    if os.access(out, os.W_OK):
-        tmp, logdir = os.path.join(out, ".restore-tmp"), out
+    wd = src.workdir()
+    if wd:
+        tmp, logdir = os.path.join(wd, ".restore-tmp"), wd
     else:
         tmp, logdir = tempfile.mkdtemp(prefix="dyrestore"), LOG_DIR
         os.makedirs(logdir, exist_ok=True)
-        say("备份所在的位置不能写入，日志放在 %s" % logdir)
+        say("%s，日志放在 %s" % ("这是 zip 备份" if src.kind == "zip" else "备份所在的位置不能写入", tilde(logdir)))
     shutil.rmtree(tmp, ignore_errors=True)
     os.makedirs(tmp)
     s = connect(mode, os.path.join(logdir, "restore-%s.log" % time.strftime("%Y%m%d-%H%M%S")))
@@ -819,25 +1070,23 @@ def restore(out, mode, want_userdata, dry_run, want_dev=None):
     try:
         stage("identify", "核对分区表，确认是同一台 " + DEV.short)
         s.partition_table(tmp)
-        cur_xml = os.path.join(tmp, "partition.xml")
-        if parse_xml(cur_xml) != parse_xml(os.path.join(out, "partition.xml")):
-            raise SpdError("这台设备的分区表和备份里的不一样，停止（不是同一型号/布局？）。什么都没写。")
+        check_layout(src, os.path.join(tmp, "partition.xml"))
         # 认机器：设备专属分区和备份不一样，多半不是同一台
         for n in DEV.identity:
             f = s.read(n, tmp)
-            if not same_content(f, os.path.join(img, n + ".bin"), sums["img/%s.bin" % n]):
+            if not src.matches(n, f):
                 say("\n⚠ %s 和备份不一样：这个备份可能不是这台 %s 的，或者它本身坏了。" % (n, DEV.short))
                 if ask("%s 和备份不一样：这个备份可能不是这台 %s 的，或者它本身坏了。\n"
                        "确定还要继续写入，请输入 继续：" % (n, DEV.short), "identity", part=n).strip() != "继续":
                     raise SpdError("已取消，什么都没写。")
                 break
-        precheck_restore(s, tmp, img, restore_data)
+        precheck_restore(s, tmp, src, restore_data)
 
         def same(n):
             if n == "userdata":
                 return False
             f = s.read(n, tmp)
-            ok = same_content(f, os.path.join(img, n + ".bin"), sums["img/%s.bin" % n])
+            ok = src.matches(n, f)
             os.remove(f)
             return ok
 
@@ -856,7 +1105,9 @@ def restore(out, mode, want_userdata, dry_run, want_dev=None):
             check_stop()
             progress(i=i, n=len(order), part=n, step="write")
             report["in_progress"] = n
-            s.write(n, os.path.join(img, n + ".bin"), timeout=6 * 3600)
+            f = src.file(n, tmp)
+            s.write(n, f, timeout=6 * 3600)
+            src.release(f)
             del report["in_progress"]
             report["written"].append(n)
             say("%s 已写入" % n)
@@ -871,7 +1122,9 @@ def restore(out, mode, want_userdata, dry_run, want_dev=None):
             if n != "userdata" and not same(n):
                 say("%s 不一致，重写一次" % n)
                 report["in_progress"] = n
-                s.write(n, os.path.join(img, n + ".bin"), timeout=3600)
+                f = src.file(n, tmp)
+                s.write(n, f, timeout=3600)
+                src.release(f)
                 del report["in_progress"]
                 rewrote = True
         if rewrote:
@@ -883,7 +1136,7 @@ def restore(out, mode, want_userdata, dry_run, want_dev=None):
                     report["mismatch"].append(n)
         if "userdata" in order:
             say("userdata 抽查头、中、尾各 64 MiB")
-            f = os.path.join(img, "userdata.bin")
+            f = src.file("userdata", tmp)
             size = os.path.getsize(f)
             n = min(64 << 20, size)
             for off in sorted({0, (size // 2) & ~0xFFFFF, size - n}):
@@ -996,7 +1249,7 @@ def fetch(devs):
 # ---------------------------------------------------------------- 入口
 def main(argv):
     global GUI, DEV
-    if len(argv) < 2 or argv[1] not in ("backup", "restore", "check", "devices", "fetch"):
+    if len(argv) < 2 or argv[1] not in ("backup", "restore", "check", "inspect", "devices", "fetch"):
         say(__doc__)
         sys.exit(1)
     args = argv[2:]
@@ -1028,7 +1281,11 @@ def main(argv):
     elif cmd == "check":
         if not pos:
             die("要指定备份目录")
-        check(pos[0], final=True)
+        open_source(pos[0]).verify(final=True)
+    elif cmd == "inspect":
+        if not pos:
+            die("要指定备份 zip")
+        inspect_backup(pos[0])
     elif cmd == "backup":
         DEV = pick_device(want_dev)
         keep_awake()

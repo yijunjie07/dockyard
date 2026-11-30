@@ -76,6 +76,10 @@ enum Snapshot {
                        mode: mode, firmware: complete ? "F50_FLYMODEM_ZYV1.0.0B09" : nil, seconds: seconds,
                        extra: extra, missing: missing)
         }
+        let zipItem = BackupItem(device: "zte-f50", stamp: "20261016-193948",
+                                 url: URL(fileURLWithPath: "/Users/x/Desktop/backup_4652.zip"), complete: true, problem: nil,
+                                 bytes: 5_678_321_192, partitions: 73, userdata: false, mode: "direct", firmware: nil,
+                                 seconds: 0, extra: true, kind: "zip")
         let demoBackups = [
             item(home, "20261130-150212", bytes: 27_400_000_000, parts: 74, userdata: true, seconds: 1980),
             item(home, "20261130-142233", complete: false, problem: "isedata：文件不存在", bytes: 5_100_000_000,
@@ -87,6 +91,7 @@ enum Snapshot {
             demoBackups[0],
             item("/Users/x/Downloads/别人发我的", "20261120-080000", bytes: 6_000_000_000, parts: 73, userdata: false,
                  seconds: 610, extra: true),
+            zipItem,
             item("/Volumes/旧U盘/备份", "20261015-120000", complete: false, problem: "所在磁盘没有连接", bytes: 0, parts: 0,
                  userdata: false, seconds: 0, extra: true, missing: true),
         ], offline: [URL(fileURLWithPath: "/Volumes/旧移动硬盘/DockyardBackups")], current: "/Volumes/备份盘/DockyardBackups")
@@ -129,6 +134,7 @@ enum Snapshot {
                 $0.job = .restore(demoBackups[0], userdata: false, brom: false); $0.stage = "identify"; $0.running = true
                 $0.ask = Ask(id: "older_system", msg: "备份的系统（安全补丁 2025-01）比 F50 现在的（2025-09）旧，而这次不还原 userdata。\n系统降级后，现在的数据很可能解不开，开机会提示清除数据。建议勾选“连 userdata 一起还原”，或者取消。\n确定继续请输入 继续：",
                              attempt: 1, detail: "", part: "") }),
+            ("16-restore-sheet-zip", AnyView(RestoreSheet(backup: zipItem, onCancel: {}, onStart: { _, _ in }))),
             ("15-stopping", running {
                 $0.job = .restore(demoBackups[0], userdata: true, brom: false); $0.stage = "write"; $0.running = true; $0.stopping = true
                 $0.stageText = "逐个比对，不一样的写回"

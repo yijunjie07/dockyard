@@ -78,6 +78,12 @@ A backup only counts once `backup.json` exists; unfinished ones get `INCOMPLETE.
 - **Restoring from anywhere** — *打开其他位置的备份…* (or drag a folder into the window) adds a single backup or a
   folder of backups. Backups on a drive that isn't plugged in are shown greyed out. A backup on a read-only drive can
   still be restored; its logs then go to `~/Library/Logs/Dockyard`.
+- **Zip backups from other tools** — a zip with one `<partition>.bin` per partition (for example from UFI-TOOLS) can be
+  opened the same way. Dockyard recognises the device from the partitions inside, checks the zip's own CRCs, and
+  restores partition by partition — comparing while it reads the zip and unpacking only what has to be written. These
+  zips have no userdata, so `metadata` is left alone too.
+- **Logs** — while a backup runs, the connection log is kept in `~/Library/Logs/Dockyard`; it moves into the backup
+  folder when the backup succeeds, and stays there (with its path in the message) when it doesn't.
 
 **A backup contains the unit's IMEI and calibration data. Keep it private and never restore it onto another unit.**
 
@@ -200,6 +206,9 @@ open Dockyard.app
   Mac 默认不能写 NTFS 格式的盘。换位置以后，旧位置里的备份照样显示。
 - **还原别处的备份**：点“打开其他位置的备份…”（或者把文件夹拖进窗口），可以加一个备份，也可以加一整个装着备份的文件夹。
   所在磁盘没插上的备份会显示成灰色。备份在只读的盘上也能还原，这时日志放在 `~/Library/Logs/Dockyard`。
+- **别的工具做的 zip 备份**：里面是一个个 `分区名.bin` 的 zip（比如 UFI-TOOLS 做的）也能这样打开。按里面的分区认设备，用 zip
+  自带的校验值检查；还原时一边读 zip 一边比对，只解压要写的分区。这种备份没有 userdata，所以 `metadata` 也不动。
+- **日志**：备份进行中，连接日志放在 `~/Library/Logs/Dockyard`；备份成功后搬进备份文件夹，失败时留在原处，提示里会写明位置。
 
 **备份里有这台设备的 IMEI 和校准数据：只自己留着，不要发给别人，也不要刷到别的机器上。**
 
