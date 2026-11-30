@@ -84,6 +84,19 @@ On restore, `calinv` (calibration log) and the runtime NV partitions are not wri
 them, and the device rebuilds them at boot. Some F50 units are reported to mirror writes from slot A to slot B in
 download mode, so restore writes B before A and verifies both; if only B differs afterwards, the result says so.
 
+### Restore safety
+
+- **Checks before the first write**: same partition table, same unit (identity partitions), no unfinished system
+  update on the device (virtual A/B merge state in `misc`), and whether the backup's system is older than the device's
+  (boot patch level — the device's encryption keys are bound to it). Anything doubtful stops the restore unless you
+  type 继续 ("continue"); nothing has been written at that point.
+- **userdata and metadata go together**: the key that decrypts userdata lives in `metadata`, so restoring without
+  userdata leaves `metadata` untouched too.
+- **Cancelling** during the write phase stops between two partitions — nothing is left half-written. Cancelling again
+  forces an immediate stop; the report names the partition that may be half-written, and restoring again rewrites it.
+- **What can't be restored**: state kept inside the chip (TEE keys, rollback counters). If the device shows "Cannot load
+  Android system" after a restore, choosing to wipe data is the safe way out; the system itself is fine.
+
 ### Permissions
 
 - **USB** — no admin password and no driver: `spd_dump` talks to the device through libusb as a normal user.
@@ -189,6 +202,17 @@ open Dockyard.app
 还原时不写 `calinv`（校准记录）和运行时 NV：`spd_dump` 对它们是跳过或擦除，开机会自己重建。
 有人发现 F50 在下载模式下写 A 槽会把 B 槽一起改掉，所以还原时先写 B 槽再写 A 槽，最后都读回核对；
 如果只有 B 槽对不上，结果里会说明。
+
+### 还原时的保护
+
+- **写入前的检查**：分区表一致；是同一台机器（比对 IMEI 所在分区）；设备上没有没完成的系统更新（读 `misc` 里虚拟 A/B 的合并状态）；
+  备份的系统不比设备现在的旧（比 boot 的安全补丁级别，设备的加密钥匙就绑定在它上面）。有疑问时必须输入“继续”才往下走，
+  否则直接停止——这时还什么都没写。
+- **userdata 和 metadata 一起还原**：解开 userdata 的钥匙在 `metadata` 里，所以不还原 userdata 时，`metadata` 也不动。
+- **取消**：写入阶段点取消，会等当前分区写完、停在两个分区之间，不会留下写了一半的分区。再点一次是强制停止，报告里会写明
+  哪个分区可能只写了一半，重新还原会重写它。
+- **还原不了的东西**：芯片里保存的状态（TEE 里的钥匙、回滚计数）。还原后如果提示“无法加载 Android 系统”，选择清除数据是
+  安全的出口，系统本身是好的。
 
 ### 权限
 

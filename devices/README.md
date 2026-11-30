@@ -21,4 +21,6 @@ then testing backup → check → restore on real hardware before calling it sup
 | `partitions.never_write` | Skipped on restore (`spd_dump` skips or only erases them) · 还原时不写 |
 | `partitions.not_in_read_all` | Partitions `r all` does not read · `r all` 不读的分区 |
 | `partitions.restore_last` | Written last, in this order · 还原时最后写、按这个顺序 |
+| `partitions.data_group` | Restored together or not at all (userdata + metadata: the key that decrypts userdata lives in metadata) · 数据组：要么一起还原，要么都不动 |
+| `partitions.misc`, `partitions.boot` | Names used to read the slot / pending-update state (AOSP misc layout) and the boot patch level · 用来读槽位、未完成的系统更新和 boot 的安全补丁 |
 | `adb.serial` | Optional: adb address used to record model / firmware / serial at backup time · 可选：备份时用 adb 记下型号和版本 |

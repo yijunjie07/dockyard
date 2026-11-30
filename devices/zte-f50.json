@@ -38,7 +38,10 @@
     "identity": ["prodnv", "miscdata"],
     "never_write": ["calinv", "nr_runtimenv1", "nr_runtimenv2"],
     "not_in_read_all": ["blackbox", "cache", "userdata"],
-    "restore_last": ["super", "metadata", "userdata", "splloader", "misc"]
+    "restore_last": ["super", "metadata", "userdata", "splloader", "misc"],
+    "data_group": ["userdata", "metadata", "cache"],
+    "misc": "misc",
+    "boot": "boot"
   },
   "adb": {"serial": "192.168.0.1:5555"}
 }

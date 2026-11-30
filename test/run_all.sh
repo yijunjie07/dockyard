@@ -17,7 +17,7 @@ n() { tr -d ' '; }
 ok() { if [ "$1" = "$2" ]; then pass=$((pass+1)); echo "  PASS $3"; else fail=$((fail+1)); echo "  FAIL $3 (got '$1' want '$2')"; fi; }
 corrupt() { python3 -I -c 'import os,sys
 for n in sys.argv[2:]:
-    p=os.path.join(sys.argv[1],n+".img"); b=bytearray(open(p,"rb").read()); b[10:20]=os.urandom(10); open(p,"wb").write(bytes(b))' $T/dev "$@"; }
+    p=os.path.join(sys.argv[1],n+".img"); b=bytearray(open(p,"rb").read()); b[4096:4106]=os.urandom(10); open(p,"wb").write(bytes(b))' $T/dev "$@"; }
 devdiff() { python3 -I - "$B" $T/dev <<'PY'
 import os,sys
 b,d=sys.argv[1],sys.argv[2]; bad=[]
@@ -132,5 +132,35 @@ corrupt boot_a; rc=$(run '还原\n\n' restore $T/ro/20990101-000000 --no-userdat
 ok "$(ls $T/logs | grep -c '^restore-.*\.log$')" 1 "日志写到了别处"
 ok "$(ls $T/logs | grep -c '^restore-report.json$')" 1 "还原报告也在那里"
 chmod -R u+w $T/ro
+echo "22 数据组：不还原 userdata 时 metadata 也不写"
+rm -f $T/config.json
+rc=$(run '\n' backup); ok $rc 0 "做一份新备份（含 userdata）"
+B4=$(ls -dt $T/backups/zte-f50/*/ | head -1); B4=${B4%/}; BSAVE=$B; B=$B4
+ok "$(python3 -I -c 'import json,sys; s=json.load(open(sys.argv[1]))["system"]; print(s["slot"], s["boot_patch"], s["pending_update"])' $B4/backup.json)" "_a 2025-01 False" "backup.json 记下槽位、boot 补丁、没有未完成的更新"
+corrupt metadata boot_a
+rc=$(run '还原\n\n' restore "$B4" --no-userdata); ok $rc 0 "不还原 userdata"
+ok "$(devdiff)" "metadata" "boot_a 写回了，metadata 没动"
+ok "$(grep -c 'metadata 也不还原' $T/last.out)" 1 "说明了原因"
+rc=$(run '还原\n\n' restore "$B4"); ok $rc 0 "连 userdata 一起还原"; ok "$(devdiff)" "" "metadata 也写回了"
+setmerge() { python3 -I -c 'import sys; p=sys.argv[1]+"/misc.img"; b=bytearray(open(p,"rb").read()); b[0x8005]=int(sys.argv[2]); open(p,"wb").write(bytes(b))' $T/dev "$1"; }
+setboot() { python3 -I -c 'import struct,sys; p=sys.argv[1]+"/boot_a.img"; b=bytearray(open(p,"rb").read()); b[16:20]=struct.pack("<I",(13<<25)|((int(sys.argv[2])-2000)<<4)|int(sys.argv[3])); open(p,"wb").write(bytes(b))' $T/dev "$1" "$2"; }
+echo "23 设备上有没完成的系统更新"
+setmerge 3; corrupt boot_a
+rc=$(run '还原\n\nno\n' restore "$B4" --no-userdata); ok $rc 1 "停下来问，回答 no 就停"
+ok "$(devdiff)" "boot_a misc" "什么都没写"
+rc=$(run '还原\n\n继续\n' restore "$B4" --no-userdata); ok $rc 0 "确认后继续"; ok "$(devdiff)" "" "写回了（misc 也回到没有更新的状态）"
+echo "24 备份的系统比设备现在的旧"
+setboot 2025 6
+rc=$(run '还原\n\nno\n' restore "$B4" --no-userdata); ok $rc 1 "停下来问"
+ok "$(grep -c '很可能解不开' $T/last.out)" 1 "说明不还原 userdata 时数据会解不开"
+rc=$(run '还原\n\nno\n' restore "$B4"); ok $rc 1 "连 userdata 还原也问"
+ok "$(grep -c '开机时可能提示清除数据' $T/last.out)" 1 "提示不一样"
+rc=$(run '还原\n\n继续\n' restore "$B4" --no-userdata); ok $rc 0 "确认后继续"; ok "$(devdiff)" "" "boot 回到备份的版本"
+echo "25 有没完成的系统更新也能备份，但会提醒"
+setmerge 2; rc=$(run '\n' backup --no-userdata); ok $rc 0 "备份成功"
+ok "$(grep -c '没完成的系统更新' $T/last.out)" 1 "提醒最好等更新完成再备份一次"
+B5=$(ls -dt $T/backups/zte-f50/*/ | head -1)
+ok "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]+"/backup.json"))["system"]["pending_update"])' $B5)" True "backup.json 记下了"
+setmerge 0; B=$BSAVE
 echo "通过 $pass 个，失败 $fail 个"
 [ $fail = 0 ]

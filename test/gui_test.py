@@ -126,6 +126,47 @@ print("8 演练")
 evs, rc, _ = run(["restore", B, "--dry-run"], {})
 ok(rc == 0 and result(evs).get("ok") and result(evs).get("order", [])[-1] == "misc", "演练返回写入顺序")
 
+def flip(n, off=4096):
+    p = os.path.join(T, "dev", n + ".img")
+    b = bytearray(open(p, "rb").read()); b[off] ^= 0xFF; open(p, "wb").write(bytes(b))
+
+
+def same_as_backup(n):
+    return open(os.path.join(T, "dev", n + ".img"), "rb").read() == open(os.path.join(B, "img", n + ".bin"), "rb").read()
+
+
+def no_fake_left():
+    time.sleep(0.5)
+    return not subprocess.run(["pgrep", "-f", "fake_spd_dump"], capture_output=True, text=True).stdout.strip()
+
+
+print("9 还原时取消：等当前分区写完再停")
+run(["restore", B, "--no-userdata"], {"confirm_restore": ["还原"]})      # 先让设备和备份一致
+flip("uboot_log"); flip("fbootlogo")
+st = {"part": None}
+def stop_on_write(p, e):
+    if e["ev"] == "progress" and e.get("step") == "write" and not st["part"]:
+        st["part"] = e["part"]
+        p.send_signal(signal.SIGTERM)
+evs, rc, _ = run(["restore", B, "--no-userdata"], {"confirm_restore": ["还原"]}, {"FAKE_SLOW": "0.3"}, stop_on_write)
+r = result(evs); rep = r.get("report", {})
+ok(rc == 130 and r.get("cancelled") and rep.get("cancelled"), "结果是“已停止”，退出码 130")
+ok(rep.get("written") == [st["part"]] and same_as_backup(st["part"]), "正在写的 %s 写完了才停" % st["part"])
+ok("interrupted" not in rep and "in_progress" not in rep and "分区之间" in r.get("msg", ""), "没有写了一半的分区")
+ok(no_fake_left(), "没有残留的 spd_dump 进程")
+
+print("10 再取消一次：强制停止")
+st2 = {"part": None}
+def force(p, e):
+    if e["ev"] == "progress" and e.get("step") == "write" and not st2["part"]:
+        st2["part"] = e["part"]
+        p.send_signal(signal.SIGTERM); time.sleep(0.3); p.send_signal(signal.SIGTERM)
+evs, rc, _ = run(["restore", B, "--no-userdata"], {"confirm_restore": ["还原"]}, {"FAKE_SLOW": "1.5"}, force)
+r = result(evs); rep = r.get("report", {})
+ok(rc == 130 and r.get("cancelled") and rep.get("interrupted") == st2["part"], "强制停止，报告写明 %s 可能只写了一半" % st2["part"])
+ok("只写了一半" in r.get("msg", ""), "提示里也写了")
+ok(no_fake_left(), "没有残留的 spd_dump 进程")
+
 shutil.rmtree(T, ignore_errors=True)
 print("通过 %d 个，失败 %d 个" % (passed, failed))
 sys.exit(1 if failed else 0)

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""造一台假 F50：分区名和顺序照真机（/dev/block/by-name），大小缩成 1~4 MiB 方便测试"""
-import json, os, sys
+"""造一台假 F50：分区名和顺序照真机（/dev/block/by-name），大小缩成 1~4 MiB 方便测试。
+misc 和 boot 照真机的格式：misc 是 AOSP 布局（当前槽 _a、没有未完成的更新），boot 是 v4 镜像头（13.0.0，补丁 2025-01）"""
+import json, os, struct, sys
 dev = sys.argv[1]
 os.makedirs(dev, exist_ok=True)
 names = ("prodnv miscdata misc trustos_a trustos_b sml_a sml_b uboot_a uboot_b uboot_log logo_a logo_b "
@@ -17,4 +18,16 @@ json.dump(layout, open(os.path.join(dev, "layout.json"), "w"))
 for i, (n, m) in enumerate(layout):
     open(os.path.join(dev, n + ".img"), "wb").write(os.urandom(m * 1048576))
 open(os.path.join(dev, "splloader.img"), "wb").write(os.urandom(256 * 1024))
+misc = bytearray(1048576)
+misc[0x800:0x802] = b"_a"
+misc[0x804:0x808] = b"BCAB"
+misc[0x8000] = 2
+misc[0x8001:0x8005] = struct.pack("<I", 0x56740AB0)
+open(os.path.join(dev, "misc.img"), "wb").write(bytes(misc))
+for n in ("boot_a", "boot_b"):
+    b = bytearray(open(os.path.join(dev, n + ".img"), "rb").read())
+    b[0:8] = b"ANDROID!"
+    b[16:20] = struct.pack("<I", (13 << 25) | ((2025 - 2000) << 4) | 1)
+    b[40:44] = struct.pack("<I", 4)
+    open(os.path.join(dev, n + ".img"), "wb").write(bytes(b))
 print(dev, len(layout), "partitions")
