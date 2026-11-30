@@ -26,3 +26,7 @@ jobs:
         run: |
           brew install libusb
           zsh build-app.sh
+
+      # Dockyard supports both the pinned spd_dump and the 2026 releases (知识库/10); keep the newer one building
+      - name: Build with a newer spd_dump
+        run: DOCKYARD_SPD_COMMIT=67304bcca3ecfeb8a6118463e2c5eee9c2a1190e zsh build-app.sh

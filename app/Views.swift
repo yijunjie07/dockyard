@@ -102,6 +102,10 @@ struct ContentView: View {
                 } else {
                     Label(dev.name, systemImage: "wifi.router").foregroundStyle(.secondary)
                 }
+                if let note = dev.statusNote {
+                    Label(note, systemImage: "flask").font(.caption).foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 locationRow
                 Toggle(isOn: $includeUserdata) {
                     VStack(alignment: .leading, spacing: 2) {
@@ -396,6 +400,9 @@ struct RestoreSheet: View {
                 Text("先核对分区表和 IMEI 所在分区，不是同一台 \(backup.deviceShort) 会停下来问你。")
                 Text("校准记录（calinv）和运行时 NV（runtimenv）不写，开机会自己重建。")
                 Text("写之前还会检查：设备上有没有没完成的系统更新、备份的系统是不是比现在的旧。")
+                if let note = backup.profile?.statusNote {
+                    Text("\(backup.deviceName)：\(note)").foregroundStyle(.orange)
+                }
             }
             .font(.callout).foregroundStyle(.secondary)
             if backup.userdata {
