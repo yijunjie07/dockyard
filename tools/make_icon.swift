@@ -1,5 +1,5 @@
 // 生成 App 图标：swift tools/make_icon.swift <输出目录>.iconset
-// 圆角方块 + 深海蓝渐变底色 + 白色船（Dockyard = 船坞）+ 底部一道水线
+// 圆角方块 + 深海蓝渐变底色 + 白色的锚（Dockyard = 船坞：船停稳、出事了能回来）
 import AppKit
 
 let out = URL(fileURLWithPath: CommandLine.arguments[1])
@@ -27,31 +27,39 @@ func render(_ px: Int) -> Data {
         .draw(in: path, angle: -90)
     NSGraphicsContext.current?.restoreGraphicsState()
 
-    let cfg = NSImage.SymbolConfiguration(pointSize: rect.width * 0.40, weight: .semibold)
-        .applying(NSImage.SymbolConfiguration(paletteColors: [.white]))
-    if let sym = NSImage(systemSymbolName: "ferry.fill", accessibilityDescription: nil)?
-        .withSymbolConfiguration(cfg) {
-        let sz = sym.size
-        sym.draw(in: NSRect(x: rect.midX - sz.width / 2, y: rect.minY + rect.height * 0.34,
-                            width: sz.width, height: sz.height))
+    // 锚：上面一个环，一根竖杆、一道横杆，下面一道弧，两头是爪。线条粗、轮廓简单，16 像素也认得出
+    let r = rect, lw = r.width * 0.075
+    func P(_ x: CGFloat, _ y: CGFloat) -> NSPoint { NSPoint(x: r.minX + x * r.width, y: r.minY + y * r.height) }
+    NSColor.white.setStroke()
+    NSColor.white.setFill()
+    let ring = NSBezierPath(ovalIn: NSRect(x: r.minX + 0.435 * r.width, y: r.minY + 0.70 * r.height,
+                                           width: 0.13 * r.width, height: 0.13 * r.height))
+    ring.lineWidth = lw * 0.8
+    ring.stroke()
+    // 竖杆用平头，免得圆头伸进环里；横杆用圆头
+    for (from, to, cap) in [(P(0.5, 0.70), P(0.5, 0.20), NSBezierPath.LineCapStyle.butt),
+                            (P(0.33, 0.62), P(0.67, 0.62), .round)] {
+        let line = NSBezierPath()
+        line.move(to: from)
+        line.line(to: to)
+        line.lineWidth = lw
+        line.lineCapStyle = cap
+        line.stroke()
     }
-    // 水线：两道浅色波浪
-    for (k, alpha) in [(0, 0.55), (1, 0.30)] {
-        let y = rect.minY + rect.height * (0.25 - 0.08 * CGFloat(k))
-        let wave = NSBezierPath()
-        let left = rect.minX + rect.width * 0.2, right = rect.maxX - rect.width * 0.2
-        let n = 4, step = (right - left) / CGFloat(n), amp = rect.height * 0.025
-        wave.move(to: NSPoint(x: left, y: y))
-        for t in 0..<n {
-            let x0 = left + CGFloat(t) * step
-            wave.curve(to: NSPoint(x: x0 + step, y: y),
-                       controlPoint1: NSPoint(x: x0 + step * 0.25, y: y + amp),
-                       controlPoint2: NSPoint(x: x0 + step * 0.75, y: y - amp))
-        }
-        wave.lineWidth = rect.width * 0.03
-        wave.lineCapStyle = .round
-        NSColor.white.withAlphaComponent(alpha).setStroke()
-        wave.stroke()
+    let arc = NSBezierPath()
+    arc.appendArc(withCenter: P(0.5, 0.44), radius: r.width * 0.25, startAngle: 200, endAngle: 340, clockwise: false)
+    arc.lineWidth = lw
+    arc.lineCapStyle = .round
+    arc.stroke()
+    let c20 = cos(20 * CGFloat.pi / 180), s20 = sin(20 * CGFloat.pi / 180)
+    for dir: CGFloat in [-1, 1] {
+        let cx = 0.5 + dir * 0.25 * c20, cy = 0.44 - 0.25 * s20
+        let fluke = NSBezierPath()
+        fluke.move(to: P(cx - 0.075 * dir, cy + 0.01))
+        fluke.line(to: P(cx + 0.045 * dir, cy + 0.11))
+        fluke.line(to: P(cx + 0.06 * dir, cy - 0.04))
+        fluke.close()
+        fluke.fill()
     }
     NSGraphicsContext.restoreGraphicsState()
     return rep.representation(using: .png, properties: [:])!
