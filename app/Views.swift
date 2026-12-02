@@ -192,7 +192,7 @@ struct ContentView: View {
         p.allowedContentTypes = [.zip, .folder]
         p.allowsMultipleSelection = true
         p.prompt = "打开"
-        p.message = "选一个备份文件夹、装着备份的文件夹（比如移动硬盘上的 DockyardBackups），或者别的工具做的备份 zip（比如 UFI-TOOLS 的）。"
+        p.message = "选一个备份文件夹、装着备份的文件夹（比如移动硬盘上的 DockyardBackups），或者别的工具做的备份（比如 UFI-TOOLS 的 zip，或者它解压出来的文件夹）。"
         guard p.runModal() == .OK else { return }
         add(p.urls)
     }
@@ -227,7 +227,7 @@ struct ContentView: View {
                     VStack(spacing: 8) {
                         Image(systemName: "tray").font(.system(size: 34)).foregroundStyle(.tertiary)
                         Text("还没有备份").foregroundStyle(.secondary)
-                        Text("先做一次完整备份，出问题时才能还原。\n备份在别的地方（也支持 UFI-TOOLS 的 zip）？点“打开其他位置的备份…”，或者拖到这里。")
+                        Text("先做一次完整备份，出问题时才能还原。\n备份在别的地方（也支持 UFI-TOOLS 的 zip 和解压出来的文件夹）？点“打开其他位置的备份…”，或者拖到这里。")
                             .font(.caption).foregroundStyle(.tertiary).multilineTextAlignment(.center)
                     }
                     .frame(maxWidth: .infinity, minHeight: 220)
@@ -293,19 +293,20 @@ struct BackupRow: View {
                     Text(backup.title).font(.body.weight(.medium))
                     if backup.userdata { Tag("含 userdata") }
                     if backup.mode == "brom" { Tag("短接") }
-                    if backup.kind == "zip" { Tag("zip 备份") }
+                    if backup.isZip { Tag("zip 备份") }
+                    if backup.kind == "folder" { Tag("没有校验值") }
                 }
                 if backup.missing {
                     Text("所在磁盘没有连接：\(prettyPath(backup.url.path))")
                         .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                 } else if backup.complete {
                     Text([backup.deviceName, bytes(backup.bytes), "\(backup.partitions) 个分区", backup.firmware ?? "",
-                          backup.kind == "zip" ? backup.url.lastPathComponent : "",
+                          backup.inspected ? backup.url.lastPathComponent : "",
                           backup.seconds > 0 ? "用时 " + duration(backup.seconds) : ""]
                             .filter { !$0.isEmpty }.joined(separator: " · "))
                         .font(.caption).foregroundStyle(.secondary)
                 } else {
-                    Text(backup.kind == "zip" ? "不能用来还原：\(backup.problem ?? "")" : "不完整，不能用来还原：\(backup.problem ?? "")")
+                    Text(backup.inspected ? "不能用来还原：\(backup.problem ?? "")" : "不完整，不能用来还原：\(backup.problem ?? "")")
                         .font(.caption).foregroundStyle(.orange).lineLimit(1)
                 }
                 if let l = location, !backup.missing {
@@ -404,8 +405,21 @@ struct RestoreSheet: View {
                 Text("先核对分区表和 IMEI 所在分区，不是同一台 \(backup.deviceShort) 会停下来问你。")
                 Text("校准记录（calinv）和运行时 NV（runtimenv）不写，开机会自己重建。")
                 Text("写之前还会检查：设备上有没有没完成的系统更新、备份的系统是不是比现在的旧。")
-                if backup.kind == "zip" {
+                switch backup.kind {
+                case "zip":
                     Text("这是别的工具做的 zip 备份：没有分区表文件，还原前逐个分区核对；只解压要写的分区。")
+                case "packed":
+                    Text("这是压缩成 zip 的 Dockyard 备份：照样核对分区表和校验值；只解压要写的分区。")
+                case "folder":
+                    Text("这是别的工具的备份解压出来的文件夹：没有分区表文件，也没有校验值——文件有没有坏查不出来，只能查空文件、全零和大小。原来的 zip 还在的话，打开 zip 更可靠。")
+                        .foregroundStyle(.orange)
+                default:
+                    EmptyView()
+                }
+                if backup.userdataSkipped {
+                    Text(backup.kind == "packed"
+                         ? "zip 里的 userdata 不能直接还原（太大）。要连 userdata 一起还原：先在访达里解压，再打开解压出来的文件夹。"
+                         : "里面的 userdata 暂不支持还原，会跳过。")
                 }
                 if let note = backup.profile?.statusNote {
                     Text("\(backup.deviceName)：\(note)").foregroundStyle(.orange)
@@ -422,7 +436,7 @@ struct RestoreSheet: View {
                 .toggleStyle(.checkbox)
             }
             if !(userdata && backup.userdata) {
-                Label(backup.userdata
+                Label(backup.userdata || backup.userdataSkipped
                       ? "不还原 userdata 时，metadata 也不还原：解开数据的钥匙和系统更新的状态都在里面，必须和 userdata 一起还原。"
                       : "这份备份没有 userdata，所以 metadata 也不还原：解开数据的钥匙在里面，必须和 userdata 一起还原。",
                       systemImage: "info.circle")
@@ -663,6 +677,7 @@ struct AskPanel: View {
         switch ask.id {
         case "pending_update": return "\(dev) 上有没完成的系统更新"
         case "older_system": return "备份的系统比 \(dev) 现在的旧"
+        case "zero_parts": return "备份里有关键分区是空的"
         default: return "备份里带着一条开机命令"
         }
     }
@@ -718,7 +733,7 @@ struct AskPanel: View {
                         .disabled(typed.trimmingCharacters(in: .whitespaces) != "继续")
                 }
             }
-        case "pending_update", "older_system", "backup_command":
+        case "pending_update", "older_system", "backup_command", "zero_parts":
             Card(icon: "exclamationmark.triangle.fill", tint: .orange) {
                 Text(warningTitle).font(.title3.weight(.medium))
                 Text(ask.msg.split(separator: "\n").filter { !$0.contains("请输入 继续") }.joined(separator: "\n"))

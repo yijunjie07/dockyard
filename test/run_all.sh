@@ -242,5 +242,64 @@ ok "$(grep -c '设备上没有这个分区' $T/last.out)" 1 "说明哪个分区�
 rc=$(run '还原\n\n' restore $T/ufi.zip); ok "$(grep -o '写入 1 个：boot_a' $T/last.out)" "写入 1 个：boot_a" "刚才确实什么都没写（boot_a 还是坏的，现在写回）"
 python3 -I $S/test/mkzip.py $T/dev $T/ud.zip --with-userdata >/dev/null
 rc=$(run '还原\n\n' restore $T/ud.zip); ok "$(grep -c 'userdata 暂不支持' $T/last.out)" 1 "zip 里的 userdata 跳过"
+echo "32 别的工具的 zip 解压出来的文件夹"
+python3 -I -c 'import sys,zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' $T/ufi.zip $T/unz
+F=$T/unz/backup_1234
+printf 'x' > "$F/._boot_a.bin"; printf 'x' > "$F/.DS_Store"     # 外置盘、访达会留下这种隐藏文件
+ok "$(python3 $TOOL inspect $F | python3 -I -c 'import json,sys; d=json.load(sys.stdin); print(d["kind"], d["device"], d["partitions"], d["problem"])')" "folder zte-f50 73 None" "认出是 F50 的备份文件夹，73 个分区（隐藏的 ._ 文件不算）"
+rc=$(run '' check $F); ok $rc 0 "检查文件夹"; ok "$(grep -c '检查完 73 个文件.*没有校验值' $T/last.out)" 1 "说清楚没有校验值"
+corrupt boot_a
+rc=$(run '还原\n\n' restore $F); ok $rc 0 "从文件夹还原"
+ok "$(grep -o '写入 1 个：boot_a' $T/last.out)" "写入 1 个：boot_a" "只写了改坏的 boot_a"
+ok "$(ls $F/*.bin | wc -l | n)" 73 "文件夹里的文件一个没少（是用户的原文件，不能当临时文件删）"
+echo "33 文件夹里有空文件、全零的分区"
+cp -R $F $T/z; Z=$T/z
+zero() { python3 -I -c 'import os,sys
+for p in sys.argv[1:]:
+    n = os.path.getsize(p); open(p,"wb").write(bytes(n))' "$@"; }
+: > $Z/logo_a.bin
+rc=$(run '' check $Z); ok $rc 1 "有空文件：不能用"; ok "$(grep -c '空的（0 字节）.*logo_a' $T/last.out)" 1 "说明是哪个"
+cp $F/logo_a.bin $Z/logo_a.bin; zero $Z/prodnv.bin
+rc=$(run '' check $Z); ok $rc 1 "存 IMEI 的分区全是 0：不能用"; ok "$(grep -c 'IMEI.*prodnv' $T/last.out)" 1 "说明原因"
+cp $F/prodnv.bin $Z/prodnv.bin; zero $Z/persist.bin $Z/logo_a.bin
+rc=$(run '' check $Z); ok $rc 0 "别的分区全是 0：只提示"; ok "$(grep -c '全是 0.*logo_a.*persist' $T/last.out)" 1 "列出全零的分区"
+rc=$(run '还原\n\nno\n' restore $Z --no-userdata); ok $rc 1 "persist 设备上不是空的：要确认，不输入“继续”就停"
+ok "$(grep -c '关键分区全是 0.*persist' $T/last.out)" 1 "问的时候说明是哪个"
+iszero() { python3 -I -c 'import sys; print(set(open(sys.argv[1],"rb").read()) == {0})' "$1"; }
+ok "$(iszero $T/dev/persist.img) $(iszero $T/dev/logo_a.img)" "False False" "什么都没写"
+rc=$(run '还原\n\n继续\n' restore $Z --no-userdata); ok $rc 0 "输入“继续”后照写"
+ok "$(iszero $T/dev/persist.img)" True "persist 写成了全 0"
+rc=$(run '还原\n\n' restore $F); ok $rc 0 "用好的文件夹还原回来"; ok "$(iszero $T/dev/persist.img)" False "persist 回来了"
+echo "34 压缩成 zip 的 Dockyard 备份（照访达“压缩”的做法，带 __MACOSX）"
+xattr -w com.dockyard.test 1 $B/img/boot_a.bin
+ditto -c -k --sequesterRsrc --keepParent $B $T/packed.zip
+xattr -d com.dockyard.test $B/img/boot_a.bin
+ok "$(unzip -l $T/packed.zip | grep -c '__MACOSX/.*/\._boot_a.bin')" 1 "zip 里确实有 __MACOSX/…/._boot_a.bin"
+ok "$(python3 $TOOL inspect $T/packed.zip | python3 -I -c 'import json,sys; d=json.load(sys.stdin); print(d["kind"], d["device"], d["has_userdata"], d["created"]==sys.argv[1], d["problem"])' "$(basename $B)")" "packed zte-f50 True True None" "认出是压缩的 Dockyard 备份（含 userdata，时间按备份记的）"
+rc=$(run '' check $T/packed.zip); ok $rc 0 "校验：zip 的 CRC 加备份里的 SHA256"
+corrupt boot_a
+rc=$(run '还原\n\n' restore $T/packed.zip); ok $rc 0 "从压缩的备份还原"
+ok "$(grep -c 'userdata 不能直接还原' $T/last.out)" 1 "说明 userdata 要先解压"
+ok "$(grep -c '写入 .*boot_a' $T/last.out)" 1 "写回了 boot_a"
+cp $T/dev/layout.json $T/l; python3 -c 'import json,sys;l=json.load(open(sys.argv[1]));l[3][1]=2;json.dump(l,open(sys.argv[1],"w"))' $T/dev/layout.json
+corrupt boot_a; rc=$(run '还原\n\n' restore $T/packed.zip); ok $rc 1 "分区表和备份里的不一样：停止"
+ok "$(grep -c '分区表和备份里的不一样' $T/last.out)" 1 "照样按 partition.xml 核对"; cp $T/l $T/dev/layout.json
+python3 -I - $T/packed.zip $T/tampered.zip <<'PY'
+import sys, zipfile
+src, dst = zipfile.ZipFile(sys.argv[1]), zipfile.ZipFile(sys.argv[2], "w")
+for zi in src.infolist():
+    data = src.read(zi)
+    if zi.filename.endswith("/img/boot_a.bin"):
+        data = data[:100] + bytes([data[100] ^ 0xFF]) + data[101:]     # CRC 重新算，只有 SHA256SUMS 能查出来
+    dst.writestr(zi, data)
+dst.close()
+PY
+rc=$(run '' check $T/tampered.zip); ok $rc 1 "文件和备份时算的 SHA256 不一样：查得出来"
+ok "$(grep -c 'boot_a（和备份时算的 SHA256 不一样）' $T/last.out)" 1 "说明是哪个文件"
+python3 -I -c 'import sys,zipfile
+with zipfile.ZipFile(sys.argv[1],"w") as z:
+    z.writestr("20990101-000000/INCOMPLETE.txt","isedata：读取失败"); z.writestr("20990101-000000/img/prodnv.bin",b"x"*4096)' $T/inc.zip
+ok "$(python3 $TOOL inspect $T/inc.zip | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["problem"])')" "这是没做完的 Dockyard 备份，不能用来还原" "压缩的未完成备份：不能用"
+rc=$(run '还原\n\n' restore $T/packed.zip); ok $rc 0 "最后还原回来"
 echo "通过 $pass 个，失败 $fail 个"
 [ $fail = 0 ]

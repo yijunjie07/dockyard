@@ -194,6 +194,42 @@ struct RunnerTest {
         res = lib.open([junkZip])
         ok(res.added == 0 && res.problems.count == 1, "不是备份的 zip 会提示：\(res.problems.first ?? "")")
 
+        print("14 别的工具的备份解压出来的文件夹")
+        let folderURL = URL(fileURLWithPath: env["FAKE_FOLDER"]!)
+        res = lib.open([folderURL])
+        let fd = lib.items.first { $0.kind == "folder" }
+        ok(res.added == 1 && fd?.complete == true && fd?.device == "zte-f50" && fd?.partitions == 73,
+           "认出是 F50 的备份文件夹，73 个分区：\(fd?.problem ?? "")")
+        (o, _, _) = run(r, .check(fd!))
+        ok(o?.ok == true && o?.msg.contains("没有校验值") == true, "检查文件夹：\(o?.msg ?? "")")
+        flip("boot_a")
+        (o, _, _) = run(r, .restore(fd!, userdata: false, brom: false))
+        ok(o?.ok == true && o?.summary.contains("boot_a") == true, "从文件夹还原：\(o?.summary ?? "")")
+        lib.reload()
+        ok(lib.items.contains { $0.kind == "folder" }, "重新扫描后文件夹备份还在列表里")
+
+        print("15 选成了 Dockyard 备份里的 img 文件夹")
+        let before = lib.items.count
+        res = lib.open([item.url.appendingPathComponent("img")])
+        ok(res.added == 1 && lib.items.count == before && !lib.items.contains { $0.url.lastPathComponent == "img" },
+           "当成备份本身打开，不会多出一个没校验值的“文件夹备份”")
+
+        print("16 压缩成 zip 的 Dockyard 备份（用访达“压缩”同样的 ditto 命令）")
+        let packed = tmp.appendingPathComponent("压缩的备份.zip")
+        let ditto = Process()
+        ditto.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        ditto.arguments = ["-c", "-k", "--sequesterRsrc", "--keepParent", item.url.path, packed.path]
+        try? ditto.run()
+        ditto.waitUntilExit()
+        res = lib.open([packed])
+        let pk = lib.items.first { $0.kind == "packed" }
+        ok(res.added == 1 && pk?.complete == true && pk?.device == "zte-f50" && pk?.stamp == item.stamp
+           && pk?.userdataSkipped == true && pk?.isZip == true,
+           "认出是压缩的 Dockyard 备份：\(pk?.problem ?? "")")
+        flip("boot_a")
+        (o, _, _) = run(r, .restore(pk!, userdata: false, brom: false))
+        ok(o?.ok == true && o?.summary.contains("boot_a") == true, "从压缩的备份还原：\(o?.summary ?? "")")
+
         print("通过 \(passed) 个，失败 \(failed) 个")
         exit(failed == 0 ? 0 : 1)
     }
