@@ -47,7 +47,14 @@ struct BackupItem: Identifiable, Hashable {
     let seconds: Int
     var extra = false       // 单独打开的（不在备份位置里），可以从列表里移除
     var missing = false     // 记得有这个备份，但它所在的磁盘没连接
-    var kind = "dockyard"   // dockyard：自己的备份文件夹；zip：别的工具（比如 UFI-TOOLS）做的 zip
+    /// dockyard：自己的备份文件夹；zip：别的工具（比如 UFI-TOOLS）做的 zip；
+    /// packed：压缩成 zip 的 Dockyard 备份；folder：别的工具的备份解压出来的文件夹（只有 分区名.bin，没有校验值）
+    var kind = "dockyard"
+    var userdataSkipped = false   // 备份里有 userdata，但这种格式不能还原它（zip 里的、别的工具的）
+
+    var isZip: Bool { kind == "zip" || kind == "packed" }
+    /// 不是 Dockyard 备份文件夹的：交给后台程序看过才知道是什么
+    var inspected: Bool { kind != "dockyard" }
 
     var id: String { url.standardizedFileURL.path }
     var profile: DeviceProfile? { DeviceProfile.find(device) }
@@ -61,20 +68,23 @@ struct BackupItem: Identifiable, Hashable {
         return "\(String(s[0..<4]))-\(String(s[4..<6]))-\(String(s[6..<8])) \(String(s[9..<11])):\(String(s[11..<13]))"
     }
 
-    private static var zipCache: [String: (Date, BackupItem)] = [:]
+    private static var inspectCache: [String: (Date, BackupItem)] = [:]
 
-    /// 别的工具做的 zip：交给后台程序认设备、数分区（按修改时间缓存）
-    static func loadZip(_ url: URL) -> BackupItem {
+    /// zip、别的工具的备份文件夹：交给后台程序认设备、数分区（按修改时间缓存）
+    static func loadInspected(_ url: URL) -> BackupItem {
         let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
-        if let c = zipCache[url.path], c.0 == mtime { return c.1 }
+        if let c = inspectCache[url.path], c.0 == mtime { return c.1 }
+        let isZip = url.pathExtension.lowercased() == "zip"
         let j = Engine.inspect(url.path)
-        let problem = j == nil ? "读不出这个 zip" : j?["problem"] as? String
+        let problem = j == nil ? (isZip ? "读不出这个 zip" : "读不出这个文件夹") : j?["problem"] as? String
         let item = BackupItem(device: j?["device"] as? String ?? "unknown",
                               stamp: j?["created"] as? String ?? url.deletingPathExtension().lastPathComponent,
                               url: url, complete: problem == nil, problem: problem,
                               bytes: (j?["bytes"] as? NSNumber)?.int64Value ?? 0, partitions: j?["partitions"] as? Int ?? 0,
-                              userdata: false, mode: "direct", firmware: nil, seconds: 0, kind: "zip")
-        zipCache[url.path] = (mtime, item)
+                              userdata: false, mode: j?["mode"] as? String ?? "direct", firmware: j?["firmware"] as? String,
+                              seconds: j?["seconds"] as? Int ?? 0, kind: j?["kind"] as? String ?? (isZip ? "zip" : "folder"),
+                              userdataSkipped: j?["has_userdata"] as? Bool ?? false)
+        inspectCache[url.path] = (mtime, item)
         return item
     }
 
@@ -218,7 +228,8 @@ final class Library: ObservableObject {
                                       url: dir, complete: false, problem: "所在磁盘没有连接", bytes: 0, partitions: 0,
                                       userdata: false, mode: "direct", firmware: nil, seconds: 0, extra: true, missing: true,
                                       kind: isZip ? "zip" : "dockyard"))
-            } else if var it = isZip ? BackupItem.loadZip(dir) : BackupItem.load(dir) {
+            } else if var it = isZip ? BackupItem.loadInspected(dir)
+                        : BackupItem.load(dir) ?? (Library.hasImages(dir) ? BackupItem.loadInspected(dir) : nil) {
                 it.extra = true
                 out.append(it)
             }
@@ -252,7 +263,13 @@ final class Library: ObservableObject {
         return url
     }
 
-    /// 打开别处的备份：一个备份目录，或者装着备份的文件夹（备份位置、设备文件夹）
+    /// 文件夹里直接放着 分区名.bin / .img（别的工具的备份解压出来的样子）
+    static func hasImages(_ url: URL) -> Bool {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: url.path) else { return false }
+        return names.contains { !$0.hasPrefix(".") && ["bin", "img"].contains(($0 as NSString).pathExtension.lowercased()) }
+    }
+
+    /// 打开别处的备份：一个备份目录、装着备份的文件夹（备份位置、设备文件夹）、zip，或者别的工具的备份解压出来的文件夹
     func open(_ urls: [URL]) -> (added: Int, problems: [String]) {
         var added = 0, problems: [String] = []
         let fm = FileManager.default
@@ -261,11 +278,17 @@ final class Library: ObservableObject {
             added += 1
         }
         for u in urls {
-            let url = u.standardizedFileURL
-            if url.pathExtension.lowercased() == "zip" {
-                let it = BackupItem.loadZip(url)
+            var url = u.standardizedFileURL
+            // 选成了 Dockyard 备份里的 img 文件夹：换成备份本身，不然就丢了校验值和分区表
+            if url.lastPathComponent == "img",
+               fm.fileExists(atPath: url.deletingLastPathComponent().appendingPathComponent("backup.json").path) {
+                url = url.deletingLastPathComponent()
+            }
+            if url.pathExtension.lowercased() == "zip" || (!Library.containsBackups(url, depth: 0) && Library.hasImages(url)
+                    && !fm.fileExists(atPath: url.appendingPathComponent("INCOMPLETE.txt").path)) {
+                let it = BackupItem.loadInspected(url)
                 if let p = it.problem {
-                    problems.append("\(url.lastPathComponent)：\(p)。")
+                    problems.append("\(url.lastPathComponent)：\(p.hasSuffix("。") ? String(p.dropLast()) : p)。")
                 } else {
                     if !config.extraBackups.contains(url.path) { config.extraBackups.append(url.path) }
                     added += 1

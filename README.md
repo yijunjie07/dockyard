@@ -82,6 +82,11 @@ A backup only counts once `backup.json` exists; unfinished ones get `INCOMPLETE.
   opened the same way. Dockyard recognises the device from the partitions inside, checks the zip's own CRCs, and
   restores partition by partition — comparing while it reads the zip and unpacking only what has to be written. These
   zips have no userdata, so `metadata` is left alone too.
+- **Unzipped folders from other tools** — the folder you get by double-clicking such a zip works too. It has no
+  checksums, so Dockyard can only refuse empty files and all-zero IMEI partitions, and asks before writing an all-zero
+  critical partition over a non-empty one. If you still have the zip, open the zip instead.
+- **Compressed Dockyard backups** — a Dockyard backup folder compressed into a zip (Finder → Compress) is checked just
+  like the folder: `backup.json`, the exact partition table and `SHA256SUMS`. Only userdata needs unzipping first.
 - **Logs** — while a backup runs, the connection log is kept in `~/Library/Logs/Dockyard`; it moves into the backup
   folder when the backup succeeds, and stays there (with its path in the message) when it doesn't.
 
@@ -208,6 +213,10 @@ open Dockyard.app
   所在磁盘没插上的备份会显示成灰色。备份在只读的盘上也能还原，这时日志放在 `~/Library/Logs/Dockyard`。
 - **别的工具做的 zip 备份**：里面是一个个 `分区名.bin` 的 zip（比如 UFI-TOOLS 做的）也能这样打开。按里面的分区认设备，用 zip
   自带的校验值检查；还原时一边读 zip 一边比对，只解压要写的分区。这种备份没有 userdata，所以 `metadata` 也不动。
+- **别的工具的 zip 解压出来的文件夹**：在访达里双击 zip 得到的文件夹也能打开。它没有校验值，只能拒绝空文件和全是 0 的
+  IMEI 分区；关键分区全是 0、而设备上的不是时，写之前会问你。原来的 zip 还在的话，打开 zip 更可靠。
+- **压缩成 zip 的 Dockyard 备份**：把备份文件夹“压缩”成 zip（比如存网盘）后也能直接打开，照样核对 `backup.json`、分区表和
+  `SHA256SUMS`。只有 userdata 要先解压才能还原。
 - **日志**：备份进行中，连接日志放在 `~/Library/Logs/Dockyard`；备份成功后搬进备份文件夹，失败时留在原处，提示里会写明位置。
 
 **备份里有这台设备的 IMEI 和校准数据：只自己留着，不要发给别人，也不要刷到别的机器上。**

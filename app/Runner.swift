@@ -134,7 +134,7 @@ enum Engine {
         ProcessInfo.processInfo.environment["DOCKYARD_TOOL"] ?? Runner.resources.appendingPathComponent("dockyard.py").path
     }
 
-    /// 看一眼别的工具做的 zip 备份（只读目录，几十毫秒）：认设备、数分区。读不出返回 nil
+    /// 看一眼 zip 或别的工具的备份文件夹（只读目录，几十毫秒）：认设备、数分区。读不出返回 nil
     static func inspect(_ path: String) -> [String: Any]? {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: Runner.python)

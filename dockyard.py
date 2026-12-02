@@ -8,13 +8,15 @@ App 用 --gui 在后台运行它：标准输出每行一个 JSON 事件（say/st
   dockyard.py backup  [--device ID] [--brom] [--no-userdata] --gui
   dockyard.py restore 备份目录 [--brom] [--no-userdata] [--dry-run] --gui
   dockyard.py check   备份目录 --gui      只在电脑上校验备份文件，不连设备
-  dockyard.py inspect 备份.zip            看一眼别的工具做的 zip 备份：认设备、数分区（给 App 用，输出一行 JSON）
+  dockyard.py inspect 备份                看一眼 zip 或别的工具的备份文件夹：认设备、数分区（给 App 用，输出一行 JSON）
   dockyard.py devices                     列出支持的设备（编译时自检用）
   dockyard.py fetch   [--device ID]       下载 BootROM 模式要用的引导文件并核对 SHA256（编译时用）
 
 每种设备一份配置：devices/<ID>.json（分区、连接参数、要下载的文件）。只有一种设备时可以不写 --device；
-还原时用哪种设备从备份里的 backup.json 读。“备份目录”也可以是别的工具（比如 UFI-TOOLS）做的 zip：
-里面是一个个 分区名.bin；设备按里面的关键分区认，还原前逐个分区核对，不整体解压。
+还原时用哪种设备从备份里的 backup.json 读。“备份目录”还可以是：
+  - 别的工具（比如 UFI-TOOLS）做的 zip，或者它解压出来的文件夹：里面是一个个 分区名.bin。设备按里面的关键分区认，
+    还原前逐个分区核对；zip 不整体解压。解压出来的文件夹没有校验值，只能查空文件和全零的关键分区；
+  - 压缩成 zip 的 Dockyard 备份：照样按 backup.json、partition.xml、SHA256SUMS 核对（userdata 要先解压才能还原）。
 
 备份放在 <备份位置>/<设备ID>/<时间>/。备份位置在 App 里选，存在 ~/Library/Application Support/Dockyard/config.json
 （App 写，这里只读），默认 ~/DockyardBackups。路径里有空格、中文都可以。
@@ -32,6 +34,7 @@ App 用 --gui 在后台运行它：标准输出每行一个 JSON 事件（say/st
 """
 import atexit
 import hashlib
+import io
 import json
 import os
 import re
@@ -754,6 +757,9 @@ def guess_devices(names):
 class DirSource:
     """Dockyard 自己的备份文件夹：img/*.bin + SHA256SUMS + partition.xml + backup.json"""
     kind = "dockyard"
+    userdata_note = None
+    zero = ()
+    tmp_reason = "备份所在的位置不能写入"
 
     def __init__(self, path):
         self.path, self.img = path, os.path.join(path, "img")
@@ -765,12 +771,7 @@ class DirSource:
         return self
 
     def device_id(self, want=None):
-        d = self.info.get("device")
-        if not isinstance(d, str):
-            die("备份里没有记录是哪种设备：%s" % self.path)
-        if want and want != d:
-            die("这个备份是 %s 的，不是 %s" % (d, want))
-        return d
+        return recorded_device(self.info, self.path, want)
 
     def names(self):
         return list(self.sums)
@@ -782,11 +783,10 @@ class DirSource:
         return bool(self.info.get("userdata")) and "userdata" in self.sums
 
     def describe(self):
-        props = self.info.get("props", {})
-        return "%s，%s" % (props.get("ro.build.display.id", "版本未知"), props.get("ro.serialno", "序列号未知"))
+        return _props_text(self.info)
 
-    def partition_xml(self):
-        return os.path.join(self.path, "partition.xml")
+    def layout(self):
+        return parse_xml(os.path.join(self.path, "partition.xml"))
 
     def size(self, n):
         return os.path.getsize(os.path.join(self.img, n + ".bin"))
@@ -806,52 +806,95 @@ class DirSource:
         return self.path if os.access(self.path, os.W_OK) else None
 
 
-class ZipSource:
-    """别的工具做的备份 zip（比如 UFI-TOOLS）：里面是一个个 分区名.bin，没有分区表文件和校验值清单。
-    校验用 zip 自带的 CRC，顺便算好 SHA256；比对时边读边算，只把要写的分区解压到临时文件夹"""
-    kind = "zip"
+def recorded_device(info, path, want=None):
+    """Dockyard 的备份：backup.json 里记着是哪种设备"""
+    d = info.get("device")
+    if not isinstance(d, str):
+        die("备份里没有记录是哪种设备：%s" % path)
+    if want and want != d:
+        die("这个备份是 %s 的，不是 %s" % (d, want))
+    return d
+
+
+def _props_text(info):
+    props = info.get("props", {})
+    return "%s，%s" % (props.get("ro.build.display.id", "版本未知"), props.get("ro.serialno", "序列号未知"))
+
+
+def _mac_junk(path):
+    """macOS 自己加的文件，不是分区镜像：访达压缩时的 __MACOSX/、外置盘上的 ._文件、.DS_Store 之类的隐藏文件"""
+    parts = path.split("/")
+    return "__MACOSX" in parts or parts[-1].startswith(".")
+
+
+def _stem(fname):
+    """分区名.bin / 分区名.img → 分区名；别的文件 → None"""
+    stem, ext = os.path.splitext(fname)
+    return stem if ext.lower() in (".bin", ".img") and stem else None
+
+
+class LooseSource:
+    """别的工具做的备份：一个个 分区名.bin，没有分区表文件和校验值清单。按里面的关键分区认设备；
+    还原前核对“每个分区设备上都有、文件不比分区大”；签名镜像只比镜像那一段。
+    子类填 members（分区名 → zip 成员或文件路径），实现 _open、size、file、release"""
+    kind = "loose"
+    where = ""                                    # “zip 里” / “文件夹里”
+    label = "别的工具做的备份"
+    integrity = ""                                # 校验靠什么（给人看）
+    userdata_note = "别的工具做的备份里的 userdata 暂不支持还原，会跳过。"
+    tmp_reason = "这是别的工具做的备份"
+    _errors = (OSError,)
 
     def __init__(self, path):
         self.path = path
         self.members, self.hashes, self._prefix = {}, {}, {}
         self.problem = None
-        try:
-            self.z = zipfile.ZipFile(path)
-        except (OSError, zipfile.BadZipFile) as e:
-            self.z, self.problem = None, "打不开这个 zip（%s）" % e
-            return
-        dup = set()
-        for zi in self.z.infolist():
-            if zi.is_dir():
-                continue
-            stem, ext = os.path.splitext(zi.filename.rsplit("/", 1)[-1])
-            if ext.lower() not in (".bin", ".img") or not stem:
-                continue
-            if stem in self.members:
-                dup.add(stem)
-            self.members[stem] = zi
-        if dup:
-            self.problem = "zip 里有重名的分区文件：%s" % "、".join(sorted(dup))
-        elif not self.members:
-            self.problem = "zip 里没有找到分区镜像（分区名.bin）"
+        self._dup = set()
+        self.zero = []          # 全是 0 的分区文件（校验时找出来）
 
-    def _read(self, n, limit=None):
-        h, left = hashlib.sha256(), limit
-        with self.z.open(self.members[n]) as f:
+    def _add(self, n, handle):
+        if n in self.members:
+            self._dup.add(n)
+        self.members[n] = handle
+
+    def _finish(self):
+        if self._dup:
+            self.problem = "%s有重名的分区文件：%s" % (self.where, "、".join(sorted(self._dup)))
+        elif not self.members:
+            self.problem = "%s没有找到分区镜像（分区名.bin）" % self.where
+
+    def _scan(self, n, limit=None):
+        """边读边算 SHA256，顺便看是不是全是 0。返回 (sha256, 全零)"""
+        h, left, zero = hashlib.sha256(), limit, True
+        with self._open(n) as f:
             while left is None or left > 0:
                 b = f.read(8 << 20 if left is None else min(8 << 20, left))
                 if not b:
                     break
                 h.update(b)
+                if zero and b.count(0) != len(b):
+                    zero = False
                 if left is not None:
                     left -= len(b)
-        return h.hexdigest()
+        return h.hexdigest(), zero
+
+    def _signed(self, n):
+        with self._open(n) as f:
+            return f.read(4) == spd_backend.SIGNED
+
+    def expected(self, n):
+        """备份时记下的 SHA256；没记就是 None"""
+        return None
+
+    def done_msg(self, k):
+        return "备份文件完好：%d 个" % k
 
     def verify(self, final=False):
         if self.problem:
             die("%s：%s" % (self.path, self.problem))
-        stage("check", "校验备份文件（zip 自带的校验值）")
-        names, bad = sorted(self.members), []
+        stage("check", "校验备份文件（%s）" % self.integrity)
+        names = sorted(n for n in self.members if n != "userdata")     # 这种备份不还原 userdata，不用读它
+        bad, empty, zero = [], [], []
         for i, n in enumerate(names, 1):
             if GUI:
                 progress(i=i, n=len(names), part=n)
@@ -859,14 +902,35 @@ class ZipSource:
                 sys.stdout.write("\r校验 %d/%d %-30s" % (i, len(names), n))
                 sys.stdout.flush()
             try:
-                self.hashes[n] = self._read(n)        # 读到结尾时 zipfile 会核对 CRC
-            except (zipfile.BadZipFile, zlib.error, EOFError, OSError) as e:
+                h, z = self._scan(n)                  # zip：读到结尾时 zipfile 会核对 CRC
+            except self._errors as e:
                 bad.append("%s（%s）" % (n, e))
+                continue
+            if self.expected(n) not in (None, h):
+                bad.append("%s（和备份时算的 SHA256 不一样）" % n)
+                continue
+            self.hashes[n] = h
+            if self.size(n) == 0:
+                empty.append(n)
+            elif z:
+                zero.append(n)
         if not GUI:
             say("")
         if bad:
-            die("zip 里这些文件坏了：" + "、".join(bad))
-        msg = "备份文件完好：%d 个（zip）" % len(names)
+            die("%s这些文件坏了：%s" % (self.where, "、".join(bad)))
+        if empty:
+            die("这些文件是空的（0 字节），备份可能没做成功，不能用来还原：" + "、".join(empty))
+        # 存 IMEI 的分区不可能是空的；别的关键分区有的机器上本来就是空的（F50 的 isedata），还原前和设备上的比
+        ids = set()
+        for d in guess_devices(self.members):
+            ids |= set(d.identity)
+        broken = [n for n in zero if n in ids]
+        if broken:
+            die("这些分区存着 IMEI 等设备专属数据，备份里却全是 0：备份没做成功，不能用来还原：" + "、".join(broken))
+        self.zero = zero
+        if zero:
+            say("这些分区的文件全是 0（多数是本来就空的分区；关键分区还原前会和设备上的比一下）：%s" % "、".join(zero))
+        msg = self.done_msg(len(names))
         if final and GUI:
             emit("result", ok=True, msg=msg, path=self.path)
         else:
@@ -877,13 +941,13 @@ class ZipSource:
         hits = guess_devices(self.members)
         if want:
             if want not in [d.id for d in hits]:
-                die("这个 zip 不像是 %s 的备份（缺它要求的关键分区）" % want)
+                die("这个备份不像是 %s 的（缺它要求的关键分区）" % want)
             return want
         if len(hits) == 1:
             return hits[0].id
         if not hits:
-            die("认不出这是哪种设备的备份：zip 里的分区和已知设备的配置都对不上。")
-        die("这个 zip 可能是这几种设备之一：%s。用 --device 指定。" % "、".join(d.id for d in hits))
+            die("认不出这是哪种设备的备份：%s的分区和已知设备的配置都对不上。" % self.where)
+        die("这个备份可能是这几种设备之一：%s。用 --device 指定。" % "、".join(d.id for d in hits))
 
     def names(self):
         return list(self.members)
@@ -892,39 +956,71 @@ class ZipSource:
         return n in self.members
 
     def has_userdata(self):
-        return False                 # zip 里的 userdata 暂不支持还原（太大，要整个解压）
+        return False
 
     def describe(self):
-        return "别的工具做的 zip 备份 %s，没有分区表文件，还原前逐个分区核对" % os.path.basename(self.path)
+        return "%s %s，没有分区表文件，还原前逐个分区核对" % (self.label, os.path.basename(self.path))
 
-    def partition_xml(self):
+    def layout(self):
         return None
-
-    def size(self, n):
-        return self.members[n].file_size
-
-    def _signed(self, n):
-        with self.z.open(self.members[n]) as f:
-            return f.read(4) == spd_backend.SIGNED
 
     def matches(self, n, cur):
         a, b = os.path.getsize(cur), self.size(n)
         if a == b:
             if n not in self.hashes:
-                self.hashes[n] = self._read(n)
+                self.hashes[n] = self._scan(n)[0]
             return sha256(cur) == self.hashes[n]
         k = min(a, b)
         if not (spd_backend.is_signed_image(cur) if a < b else self._signed(n)):
             return False
         if (n, k) not in self._prefix:
-            self._prefix[(n, k)] = self._read(n, k)
+            self._prefix[(n, k)] = self._scan(n, k)[0]
         return sha256(cur, k) == self._prefix[(n, k)]
+
+    def workdir(self):
+        return None
+
+
+class ZipSource(LooseSource):
+    """别的工具做的备份 zip（比如 UFI-TOOLS）。校验用 zip 自带的 CRC，顺便算好 SHA256；
+    比对时边读边算，只把要写的分区解压到临时文件夹"""
+    kind = "zip"
+    where = "zip 里"
+    label = "别的工具做的 zip 备份"
+    integrity = "zip 自带的校验值"
+    userdata_note = "zip 里的 userdata 暂不支持还原，会跳过。"
+    tmp_reason = "这是 zip 备份"
+    _errors = (zipfile.BadZipFile, zlib.error, EOFError, OSError)
+
+    def __init__(self, path):
+        LooseSource.__init__(self, path)
+        try:
+            self.z = zipfile.ZipFile(path)
+        except (OSError, zipfile.BadZipFile) as e:
+            self.z, self.problem = None, "打不开这个 zip（%s）" % e
+            return
+        for zi in self.z.infolist():
+            if zi.is_dir() or _mac_junk(zi.filename):
+                continue
+            n = _stem(zi.filename.rsplit("/", 1)[-1])
+            if n:
+                self._add(n, zi)
+        self._finish()
+
+    def done_msg(self, k):
+        return "备份文件完好：%d 个（zip）" % k
+
+    def _open(self, n):
+        return self.z.open(self.members[n])
+
+    def size(self, n):
+        return self.members[n].file_size
 
     def file(self, n, tmp):
         d = os.path.join(tmp, "from-zip")
         os.makedirs(d, exist_ok=True)
         path = os.path.join(d, n + ".bin")
-        with self.z.open(self.members[n]) as fi, open(path, "wb") as fo:
+        with self._open(n) as fi, open(path, "wb") as fo:
             shutil.copyfileobj(fi, fo, 8 << 20)
         return path
 
@@ -934,23 +1030,141 @@ class ZipSource:
         except OSError:
             pass
 
-    def workdir(self):
-        return None
+
+class PackedSource(ZipSource):
+    """压缩成 zip 的 Dockyard 备份（比如在访达里“压缩”了备份文件夹）：照 Dockyard 自己的备份核对——
+    设备看 backup.json，分区表要和 partition.xml 完全一样，每个文件要和 SHA256SUMS 一致。
+    userdata 有 20 GiB，不从 zip 里解压还原：要还原它就先解压，再打开解压出来的文件夹"""
+    kind = "packed"
+    label = "压缩成 zip 的 Dockyard 备份"
+    integrity = "zip 自带的校验值和备份时算的 SHA256"
+    userdata_note = "zip 里的 userdata 不能直接还原，会跳过。要连 userdata 一起还原：先把 zip 解压，再打开解压出来的文件夹。"
+
+    def __init__(self, path, z, mark):
+        LooseSource.__init__(self, path)
+        self.z, base = z, mark[:-len(DONE_MARK)]          # "20261201-101010/" 或 ""
+        self.info, self.sums, self.xml = {}, {}, None
+        have = set(z.namelist())
+        miss = [f for f in ("SHA256SUMS", "partition.xml") if base + f not in have]
+        if miss:
+            self.problem = "zip 里的 Dockyard 备份缺少 %s" % "、".join(miss)
+            return
+        try:
+            self.info = json.loads(z.read(mark).decode("utf-8"))
+            self.xml = z.read(base + "partition.xml")
+            for line in z.read(base + "SHA256SUMS").decode("utf-8").split("\n"):
+                if line.strip():
+                    h, rel = line.split("  ", 1)
+                    self.sums[rel[4:-4]] = h           # img/分区名.bin
+        except (ValueError, zipfile.BadZipFile, zlib.error, OSError) as e:
+            self.problem = "zip 里的 Dockyard 备份读不出来（%s）" % e
+            return
+        for n in self.sums:
+            m = base + "img/" + n + ".bin"
+            if m in have:
+                self.members[n] = z.getinfo(m)
+        lost = sorted(set(self.sums) - set(self.members))
+        if lost:
+            self.problem = "zip 里少了这些分区文件：" + "、".join(lost)
+
+    def expected(self, n):
+        return self.sums.get(n)
+
+    def device_id(self, want=None):
+        return recorded_device(self.info, self.path, want)
+
+    def describe(self):
+        return "%s（%s）" % (_props_text(self.info), self.label)
+
+    def layout(self):
+        return parse_xml(io.BytesIO(self.xml))
+
+
+class FolderSource(LooseSource):
+    """别的工具的备份解压出来的文件夹（比如在访达里双击了 UFI-TOOLS 的 zip）：只有 分区名.bin，没有校验值。
+    只能查出空文件和全零的关键分区，文件有没有坏查不出来；原来的 zip 还在的话用 zip 更可靠"""
+    kind = "folder"
+    where = "文件夹里"
+    label = "别的工具做的备份文件夹"
+    integrity = "这个文件夹没有校验值，只查空文件和全零"
+    tmp_reason = "这是别的工具做的备份文件夹"
+
+    def __init__(self, path):
+        LooseSource.__init__(self, path)
+        try:
+            files = sorted(os.listdir(path))
+        except OSError as e:
+            self.problem = "打不开这个文件夹（%s）" % e.strerror
+            return
+        for f in files:
+            n = None if _mac_junk(f) else _stem(f)
+            if n and os.path.isfile(os.path.join(path, f)):
+                self._add(n, os.path.join(path, f))
+        self._finish()
+
+    def done_msg(self, k):
+        return ("检查完 %d 个文件：没有空文件，关键分区也不是全 0。这个文件夹没有校验值，文件有没有坏查不出来；"
+                "原来的 zip 还在的话，用 zip 还原更可靠。" % k)
+
+    def _open(self, n):
+        return open(self.members[n], "rb")
+
+    def size(self, n):
+        return os.path.getsize(self.members[n])
+
+    def file(self, n, tmp):
+        return self.members[n]
+
+    def release(self, path):
+        pass                      # 是用户自己的文件，不能删
 
 
 def open_source(path):
-    return ZipSource(path) if path.lower().endswith(".zip") and os.path.isfile(path) else DirSource(path)
+    """按路径选备份来源：zip（别的工具的，或者压缩过的 Dockyard 备份）、Dockyard 的备份文件夹、别的工具的备份文件夹"""
+    if os.path.isfile(path) and path.lower().endswith(".zip"):
+        src = ZipSource(path)
+        if src.z is None:
+            return src
+        files = [n for n in src.z.namelist() if not n.endswith("/") and not _mac_junk(n)]
+        marks = [n for n in files if n.rsplit("/", 1)[-1] == DONE_MARK]
+        if len(marks) == 1:
+            return PackedSource(path, src.z, marks[0])
+        if len(marks) > 1:
+            src.problem = "zip 里有 %d 个 Dockyard 备份，先解压，再分别打开" % len(marks)
+        elif any(n.rsplit("/", 1)[-1] == INCOMPLETE for n in files):
+            src.problem = "这是没做完的 Dockyard 备份，不能用来还原"
+        return src
+    if any(os.path.exists(os.path.join(path, f)) for f in (DONE_MARK, INCOMPLETE, "img")):
+        return DirSource(path)
+    return FolderSource(path)
 
 
 def inspect_backup(path):
-    """给 App 用：看一眼一个 zip 备份（只读目录，不校验内容），输出一行 JSON"""
-    src = ZipSource(path)
-    out = {"kind": "zip", "path": path, "partitions": len(src.members),
-           "bytes": sum(zi.file_size for zi in src.members.values()),
-           "has_userdata": "userdata" in src.members, "device": None, "device_name": None,
-           "created": time.strftime("%Y%m%d-%H%M%S", time.localtime(os.path.getmtime(path))) if os.path.exists(path) else None,
+    """给 App 用：看一眼 zip 或别的工具的备份文件夹（只读目录，不校验内容）：认设备、数分区，输出一行 JSON"""
+    src = open_source(path)
+    if isinstance(src, DirSource):
+        out = {"kind": "dockyard", "path": path, "problem": "这是 Dockyard 的备份文件夹，不用这样看"}
+        sys.stdout.write(json.dumps(out, ensure_ascii=False) + "\n")
+        return
+    mtime = os.path.getmtime(path) if os.path.exists(path) else None
+    out = {"kind": src.kind, "path": path, "partitions": len(src.members),
+           "bytes": sum(src.size(n) for n in src.members), "has_userdata": "userdata" in src.members,
+           "device": None, "device_name": None, "firmware": None, "mode": "direct", "seconds": 0,
+           "created": time.strftime("%Y%m%d-%H%M%S", time.localtime(mtime)) if mtime else None,
            "problem": src.problem}
-    if not src.problem:
+    if src.problem:
+        pass
+    elif src.kind == "packed":
+        info, devs = src.info, load_devices()
+        d = info.get("device")
+        out.update(device=d, firmware=info.get("props", {}).get("ro.build.display.id"),
+                   mode=info.get("mode", "direct"), seconds=info.get("seconds", 0),
+                   created=info.get("created") or out["created"])
+        if d in devs:
+            out["device_name"] = devs[d].name
+        else:
+            out["problem"] = "备份里记的设备（%s）这个版本的 Dockyard 不认识" % d
+    else:
         hits = guess_devices(src.members)
         if len(hits) == 1:
             out["device"], out["device_name"] = hits[0].id, hits[0].name
@@ -962,9 +1176,11 @@ def inspect_backup(path):
 
 
 def check_layout(src, cur_xml):
-    """备份和设备的分区对得上吗。Dockyard 的备份：分区表完全一样；zip：每个分区设备上都有、文件不比分区大"""
-    if src.partition_xml():
-        if parse_xml(cur_xml) != parse_xml(src.partition_xml()):
+    """备份和设备的分区对得上吗。Dockyard 的备份（包括压缩成 zip 的）：分区表完全一样；
+    别的工具的备份：每个分区设备上都有、文件不比分区大"""
+    lay = src.layout()
+    if lay is not None:
+        if parse_xml(cur_xml) != lay:
             raise SpdError("这台设备的分区表和备份里的不一样，停止（不是同一型号/布局？）。什么都没写。")
         return
     dev, bad = dict(parse_xml(cur_xml)), []
@@ -979,7 +1195,17 @@ def check_layout(src, cur_xml):
         raise SpdError("这个备份和这台设备的分区对不上，停止，什么都没写：\n  " + "\n  ".join(bad[:12]))
 
 
-def precheck_restore(s, tmp, src, restore_data):
+def all_zero(path):
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(8 << 20)
+            if not b:
+                return True
+            if b.count(0) != len(b):
+                return False
+
+
+def precheck_restore(s, tmp, src, restore_data, order):
     """认完机器、写任何东西之前的检查：设备上有没有没完成的系统更新、备份的 misc 有没有待执行的
     recovery 命令、备份的系统是不是比设备现在的旧。用户不输入“继续”就停，什么都不写"""
     def read_dev(n):
@@ -1022,6 +1248,19 @@ def precheck_restore(s, tmp, src, restore_data):
                    % (patch_text(bv), DEV.short, patch_text(dv)))
         if ask(why + "\n确定继续请输入 继续：", "older_system", backup=patch_text(bv), device=patch_text(dv)).strip() != "继续":
             raise SpdError("已取消，什么都没写。")
+    # 别的工具的备份里全是 0 的关键分区：设备上也是空的就没事（一样会跳过）；设备上不是空的，写进去等于清空它
+    wipe = []
+    for n in src.zero:
+        if n in order and n in DEV.critical:
+            f = read_dev(n)
+            if not all_zero(f):
+                wipe.append(n)
+            os.remove(f)
+    if wipe:
+        if ask("备份里这些关键分区全是 0，而 %s 上现在不是：%s。\n写进去等于把它们清空，多半是备份没做好，"
+               "还原后可能开不了机，或者丢掉校准数据。\n确定继续请输入 继续：" % (DEV.short, "、".join(wipe)),
+               "zero_parts", parts=wipe).strip() != "继续":
+            raise SpdError("已取消，什么都没写。")
 
 
 def restore(out, mode, want_userdata, dry_run, want_dev=None):
@@ -1029,8 +1268,8 @@ def restore(out, mode, want_userdata, dry_run, want_dev=None):
     src = open_source(out).verify()
     DEV = pick_device(src.device_id(want_dev))
     names = src.names()
-    if src.kind == "zip" and "userdata" in names:
-        say("zip 里的 userdata 暂不支持还原，会跳过。")
+    if src.userdata_note and "userdata" in names:
+        say(src.userdata_note)
     # 数据组（userdata + metadata）要么一起还原，要么都不动：解开 userdata 的钥匙、系统更新和 checkpoint 的状态
     # 都在 metadata 里，只还原其中一个，数据可能解不开
     restore_data = want_userdata and src.has_userdata()
@@ -1061,7 +1300,7 @@ def restore(out, mode, want_userdata, dry_run, want_dev=None):
     else:
         tmp, logdir = tempfile.mkdtemp(prefix="dyrestore"), LOG_DIR
         os.makedirs(logdir, exist_ok=True)
-        say("%s，日志放在 %s" % ("这是 zip 备份" if src.kind == "zip" else "备份所在的位置不能写入", tilde(logdir)))
+        say("%s，日志放在 %s" % (src.tmp_reason, tilde(logdir)))
     shutil.rmtree(tmp, ignore_errors=True)
     os.makedirs(tmp)
     s = connect(mode, os.path.join(logdir, "restore-%s.log" % time.strftime("%Y%m%d-%H%M%S")))
@@ -1080,7 +1319,7 @@ def restore(out, mode, want_userdata, dry_run, want_dev=None):
                        "确定还要继续写入，请输入 继续：" % (n, DEV.short), "identity", part=n).strip() != "继续":
                     raise SpdError("已取消，什么都没写。")
                 break
-        precheck_restore(s, tmp, src, restore_data)
+        precheck_restore(s, tmp, src, restore_data, order)
 
         def same(n):
             if n == "userdata":
@@ -1284,7 +1523,7 @@ def main(argv):
         open_source(pos[0]).verify(final=True)
     elif cmd == "inspect":
         if not pos:
-            die("要指定备份 zip")
+            die("要指定备份 zip 或文件夹")
         inspect_backup(pos[0])
     elif cmd == "backup":
         DEV = pick_device(want_dev)

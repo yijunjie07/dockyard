@@ -182,6 +182,25 @@ evs, rc, junk = run(["restore", T + "/ufi.zip", "--no-userdata"], {"confirm_rest
 ok(rc == 0 and result(evs).get("report", {}).get("written") == ["boot_a"], "从 zip 还原，只写了 boot_a：%s" % result(evs).get("summary"))
 ok(not junk, "标准输出照样全是 JSON")
 
+print("13 别的工具的备份解压出来的文件夹")
+import zipfile
+zipfile.ZipFile(T + "/ufi.zip").extractall(T + "/unz")
+F = T + "/unz/backup_1234"
+evs, rc, junk = run(["check", F], {})
+ok(rc == 0 and "没有校验值" in result(evs).get("msg", ""), "检查文件夹：结果里说明没有校验值")
+flip("boot_a")
+evs, rc, junk = run(["restore", F, "--no-userdata"], {"confirm_restore": ["还原"], "plug": [""]})
+ok(rc == 0 and result(evs).get("report", {}).get("written") == ["boot_a"], "从文件夹还原，只写了 boot_a：%s" % result(evs).get("summary"))
+
+print("14 备份里全零的关键分区，设备上不是：问 zero_parts")
+shutil.copytree(F, T + "/zero")
+n = os.path.getsize(T + "/zero/persist.bin")
+open(T + "/zero/persist.bin", "wb").write(bytes(n))
+evs, rc, junk = run(["restore", T + "/zero", "--no-userdata"], {"confirm_restore": ["还原"], "plug": [""], "zero_parts": ["no"]})
+ok(rc == 1 and any(e["ev"] == "ask" and e.get("id") == "zero_parts" and e.get("parts") == ["persist"] for e in evs),
+   "问了 zero_parts（parts = persist），回答不是“继续”就停")
+ok(not junk, "标准输出照样全是 JSON")
+
 shutil.rmtree(T, ignore_errors=True)
 print("通过 %d 个，失败 %d 个" % (passed, failed))
 sys.exit(1 if failed else 0)
